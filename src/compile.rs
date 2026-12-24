@@ -58,6 +58,10 @@ pub struct ModelStats {
     pub unminimized_states: usize,
     /// Reachable left-context (backtrack summary) states seen in BFS.
     pub left_summaries: usize,
+    /// Distinct raw AC subset states seen in BFS.
+    pub raw_subsets: usize,
+    /// Distinct pending-queue configurations seen in BFS states.
+    pub queue_configs: usize,
     pub disabled_reason: Option<String>,
 }
 
@@ -197,6 +201,32 @@ const WILD: u16 = u16::MAX;
 
 /// BFS machine state: (raw AC subset, backtrack summary, pending dec_sigs).
 type BuilderState = (u16, u16, Vec<u16>);
+
+/// Diagnostic counters populated by the builder even when it bails
+/// (step-0 three-factor breakdown: subsets / hist / queue / total).
+#[derive(Default)]
+struct PartialStats {
+    raw_subsets: usize,
+    hist_count: usize,
+    queue_configs: usize,
+    states_seen: usize,
+}
+
+fn fill_partial(
+    partial: &mut PartialStats,
+    builder_raw: usize,
+    builder_hist: usize,
+    states: &[BuilderState],
+) {
+    partial.raw_subsets = builder_raw;
+    partial.hist_count = builder_hist;
+    partial.states_seen = states.len();
+    let mut queues: BTreeSet<&Vec<u16>> = BTreeSet::new();
+    for st in states {
+        queues.insert(&st.2);
+    }
+    partial.queue_configs = queues.len();
+}
 
 struct PatBuilder<'a> {
     program: &'a Program,
@@ -540,6 +570,7 @@ fn build_pattern_machine(
     _right_r_param: usize,
     caps: &Caps,
     fuel: &mut Fuel,
+    partial: &mut PartialStats,
 ) -> Result<Built, CompileError> {
     let n_classes = quotient.n_classes;
     if n_classes == 0 {
@@ -952,12 +983,29 @@ fn build_pattern_machine(
     while cursor < states.len() {
         let state = states[cursor].clone();
         for sym in 0..=n_syms {
-            let (out, next_key) = builder.transition(&state, sym, fuel)?;
+            let (out, next_key) = match builder.transition(&state, sym, fuel) {
+                Ok(v) => v,
+                Err(e) => {
+                    fill_partial(
+                        partial,
+                        builder.raw_sets.len(),
+                        builder.hist_sets.len(),
+                        &states,
+                    );
+                    return Err(e);
+                }
+            };
             out_flat.push(out);
             let nid = match state_id.get(&next_key) {
                 Some(&id) => id,
                 None => {
                     if states.len() >= bfs_cap {
+                        fill_partial(
+                            partial,
+                            builder.raw_sets.len(),
+                            builder.hist_sets.len(),
+                            &states,
+                        );
                         return Err(CompileError::StatesExceeded);
                     }
                     let id = states.len() as u16;
@@ -971,6 +1019,7 @@ fn build_pattern_machine(
         cursor += 1;
     }
     let left_summaries = builder.hist_sets.len();
+    fill_partial(partial, builder.raw_sets.len(), left_summaries, &states);
     Ok(Built {
         next: next_flat,
         out: out_flat,
@@ -1387,128 +1436,127 @@ fn compile_inner(
     // partially-gutted machine.
     let n_classes = quotient.n_classes;
     let alphabet = usize::from(n_classes) + 1;
-    let base_stages = stages.clone();
-    let mut last_routes = routes.clone();
-    for reach_cap in [right_r].iter().copied() {
-        let mut att_stages = base_stages.clone();
-        let mut att_routes = routes.clone();
-        if reach_cap < right_r {
-            att_stages.retain(|&li| {
-                let keep = match program
-                    .lookups
-                    .get(usize::from(li))
-                    .and_then(|s| s.as_ref())
-                {
-                    Some(l) => match &l.body {
-                        LookupBody::Contextual(subs) => {
-                            subs.iter().flatten().all(|r| r.right_reach() <= reach_cap)
-                        }
-                        _ => true,
-                    },
-                    None => true,
-                };
-                if !keep {
-                    att_routes.push(OracleRoute {
-                        lookup: li,
-                        reason: "right reach exceeds retry cap (state budget)",
-                    });
-                }
-                keep
-            });
+    let mut partial = PartialStats::default();
+    let built = build_pattern_machine(
+        &program,
+        &compiled,
+        &stages,
+        &quotient,
+        right_r,
+        caps,
+        fuel,
+        &mut partial,
+    );
+    let (next_flat, out_flat, n_syms, sym_of_class) = match built {
+        Ok(b) => {
+            stats.ac_nodes = b.ac_nodes;
+            stats.pattern_len_total = b.pattern_len_total;
+            stats.unminimized_states = b.unminimized;
+            stats.left_summaries = b.left_summaries;
+            stats.raw_subsets = partial.raw_subsets;
+            stats.queue_configs = partial.queue_configs;
+            stats.right_radius = b.right_r;
+            (b.next, b.out, b.n_syms, b.sym_of_class)
         }
-        last_routes = att_routes.clone();
-        let built = build_pattern_machine(
-            &program,
-            &compiled,
-            &att_stages,
-            &quotient,
-            right_r,
-            caps,
-            fuel,
-        );
-        let (next_flat, out_flat, n_syms, sym_of_class) = match built {
-            Ok(b) => {
-                stats.ac_nodes = b.ac_nodes;
-                stats.pattern_len_total = b.pattern_len_total;
-                stats.unminimized_states = b.unminimized;
-                stats.left_summaries = b.left_summaries;
-                stats.right_radius = b.right_r;
-                (b.next, b.out, b.n_syms, b.sym_of_class)
-            }
-            Err(CompileError::StatesExceeded) => continue,
-            Err(CompileError::FuelExhausted) => {
-                return Ok(disabled_model(
-                    "compile fuel exhausted".into(),
-                    stats,
-                    att_routes,
-                ));
-            }
-            Err(CompileError::CapExceeded(what)) => {
-                return Ok(disabled_model(
-                    format!("cap exceeded: {what}"),
-                    stats,
-                    att_routes,
-                ));
-            }
-            Err(e) => return Err(e),
-        };
-        // Moore fuel estimate: ~alphabet ops per state per round.
-        // Skip doomed Moore runs so retries at lower reach caps still
-        // have budget left.
-        let moore_est = (stats.unminimized_states as u64)
-            .saturating_mul((usize::from(n_syms) + 1) as u64)
-            .saturating_mul(8);
-        if moore_est > fuel.remaining {
-            continue;
+        Err(CompileError::StatesExceeded) => {
+            stats.raw_subsets = partial.raw_subsets;
+            stats.left_summaries = partial.hist_count;
+            stats.queue_configs = partial.queue_configs;
+            stats.unminimized_states = partial.states_seen;
+            let mut m = CompiledModel {
+                tier: Tier::Oracle,
+                machine: None,
+                stats,
+                oracle_routes: routes,
+            };
+            m.stats.disabled_reason = Some("state cap exceeded: pattern-state construction".into());
+            return Ok(m);
         }
-        let (min_next, min_out, _map) = match crate::moore::minimize(
-            &next_flat,
-            &out_flat,
-            usize::from(n_syms) + 1,
-            caps.max_states,
-            fuel,
-        ) {
-            Ok(v) => v,
-            Err(CompileError::StatesExceeded) => continue,
-            Err(CompileError::FuelExhausted) => continue,
-            Err(e) => return Err(e),
-        };
-        // Expand the minimized symbol machine to the quotient-class
-        // alphabet (classes sharing a raw signature share transitions).
-        let s_alphabet = usize::from(n_syms) + 1;
-        let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
-        let mut exp_next = vec![0u16; m_states * alphabet];
-        let mut exp_out = vec![0u16; m_states * alphabet];
-        for st in 0..m_states {
-            for c in 0..usize::from(n_classes) {
-                let src = usize::from(sym_of_class[c]);
-                exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
-                exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
-            }
-            exp_next[st * alphabet + usize::from(n_classes)] =
-                min_next[st * s_alphabet + usize::from(n_syms)];
-            exp_out[st * alphabet + usize::from(n_classes)] =
-                min_out[st * s_alphabet + usize::from(n_syms)];
+        Err(CompileError::FuelExhausted) => {
+            return Ok(disabled_model(
+                "compile fuel exhausted".into(),
+                stats,
+                routes,
+            ));
         }
-        let machine = Machine::new(exp_next, exp_out, n_classes, quotient.class_of)?;
-        stats.n_states = usize::from(machine.n_states());
-        stats.compiled_lookups = att_stages.len();
-        stats.oracle_lookups = att_routes.len();
-        return Ok(CompiledModel {
-            tier: Tier::Transducer,
-            machine: Some(machine),
-            stats,
-            oracle_routes: att_routes,
-        });
-    }
-    let mut m = CompiledModel {
-        tier: Tier::Oracle,
-        machine: None,
-        stats,
-        oracle_routes: last_routes,
+        Err(CompileError::CapExceeded(what)) => {
+            return Ok(disabled_model(
+                format!("cap exceeded: {what}"),
+                stats,
+                routes,
+            ));
+        }
+        Err(e) => return Err(e),
     };
-    m.stats.disabled_reason = Some("state cap exceeded at all reach caps".into());
-    Ok(m)
+    // Moore fuel estimate: ~alphabet ops per state per round. Skip
+    // doomed Moore runs (tier Oracle) instead of burning the budget.
+    let moore_est = (stats.unminimized_states as u64)
+        .saturating_mul((usize::from(n_syms) + 1) as u64)
+        .saturating_mul(8);
+    if moore_est > fuel.remaining {
+        let mut m = CompiledModel {
+            tier: Tier::Oracle,
+            machine: None,
+            stats,
+            oracle_routes: routes,
+        };
+        m.stats.disabled_reason = Some("state cap exceeded: minimized machine (fuel)".into());
+        return Ok(m);
+    }
+    let (min_next, min_out, _map) = match crate::moore::minimize(
+        &next_flat,
+        &out_flat,
+        usize::from(n_syms) + 1,
+        caps.max_states,
+        fuel,
+    ) {
+        Ok(v) => v,
+        Err(CompileError::StatesExceeded) => {
+            let mut m = CompiledModel {
+                tier: Tier::Oracle,
+                machine: None,
+                stats,
+                oracle_routes: routes,
+            };
+            m.stats.disabled_reason = Some("state cap exceeded: minimized machine".into());
+            return Ok(m);
+        }
+        Err(CompileError::FuelExhausted) => {
+            return Ok(disabled_model(
+                "compile fuel exhausted".into(),
+                stats,
+                routes,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    // Expand the minimized symbol machine to the quotient-class
+    // alphabet (classes sharing a raw signature share transitions).
+    let s_alphabet = usize::from(n_syms) + 1;
+    let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
+    let mut exp_next = vec![0u16; m_states * alphabet];
+    let mut exp_out = vec![0u16; m_states * alphabet];
+    for st in 0..m_states {
+        for c in 0..usize::from(n_classes) {
+            let src = usize::from(sym_of_class[c]);
+            exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
+            exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
+        }
+        exp_next[st * alphabet + usize::from(n_classes)] =
+            min_next[st * s_alphabet + usize::from(n_syms)];
+        exp_out[st * alphabet + usize::from(n_classes)] =
+            min_out[st * s_alphabet + usize::from(n_syms)];
+    }
+    let machine = Machine::new(exp_next, exp_out, n_classes, quotient.class_of)?;
+    stats.n_states = usize::from(machine.n_states());
+    stats.compiled_lookups = stages.len();
+    stats.oracle_lookups = routes.len();
+    Ok(CompiledModel {
+        tier: Tier::Transducer,
+        machine: Some(machine),
+        stats,
+        oracle_routes: routes,
+    })
 }
 
 /// Count compiled contextual lookups whose produced glyphs intersect

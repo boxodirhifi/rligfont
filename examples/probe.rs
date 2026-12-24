@@ -78,8 +78,13 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
                 s.dataflow_self_feed_lookups
             );
             println!(
-                "pattern-state: ac_nodes = {}, pattern_len_total = {}, unminimized_states = {}, left_summaries = {}",
-                s.ac_nodes, s.pattern_len_total, s.unminimized_states, s.left_summaries
+                "pattern-state: ac_nodes = {}, pattern_len_total = {}, unminimized_states = {}, left_summaries = {}, raw_subsets = {}, queue_configs = {}",
+                s.ac_nodes,
+                s.pattern_len_total,
+                s.unminimized_states,
+                s.left_summaries,
+                s.raw_subsets,
+                s.queue_configs
             );
             if let Some(reason) = &s.disabled_reason {
                 println!("degradation reason = {reason}");
