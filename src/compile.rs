@@ -198,6 +198,10 @@ struct Built {
     right_r: usize,
 }
 
+/// Cached raw AC transition: reduced next-subset id plus the
+/// harvested (rule, reach) completions for the consumed symbol.
+type RawTrans = (u16, Vec<(u16, u16)>);
+
 /// Pending anchor queue entry: decided signature of its raw glyph
 /// (MAX for pad sentinels) and harvested rule completions.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -256,13 +260,13 @@ struct PatBuilder<'a> {
     // Edge labels are predicate ids; a terminal node means its rule's
     // raw pattern completed at this symbol.
     raw_edges: Vec<Vec<(u16, u16)>>,
+    raw_fail: Vec<usize>,
     raw_term: Vec<Vec<u32>>,
     pred_class: Vec<Vec<bool>>,
     sym_rep_class: Vec<u16>,
     raw_sets: Vec<Vec<u16>>,
     raw_ids: BTreeMap<Vec<u16>, u16>,
-    raw_cache: BTreeMap<(u16, u16), u16>,
-    harvest_cache: BTreeMap<(u16, u16), Vec<(u16, u16)>>,
+    raw_cache: BTreeMap<(u16, u16), RawTrans>,
     // Backtrack AC over the effective stream (subset, by bt_sig).
     bt_edges: Vec<BTreeMap<u16, usize>>,
     bt_fail: Vec<usize>,
@@ -370,12 +374,18 @@ impl<'a> PatBuilder<'a> {
         id
     }
 
-    /// Raw AC subset transition over unpadded patterns: active
-    /// pattern prefixes after consuming `sym` (WILD-free since 1c
-    /// step 1; terminals stay in the subset for harvesting).
-    fn raw_transition(&mut self, subset: u16, sym: u16) -> u16 {
-        if let Some(&id) = self.raw_cache.get(&(subset, sym)) {
-            return id;
+    /// Raw AC subset transition over unpadded patterns with failure
+    /// links (1c step 2). Sources are the failure-chain closure of the
+    /// stored (maximal-element) subset — the chain ends at the root, so
+    /// the old explicit root restart is subsumed. Children along every
+    /// matching edge form the full fail-closed next set; terminals are
+    /// harvested from it (a non-maximal node can still be terminal),
+    /// then the set is reduced to its maximal elements for canonical
+    /// state identity. Returns (reduced subset id, harvested
+    /// (rule, reach) pairs for the emitting anchor's queue slots).
+    fn raw_transition(&mut self, subset: u16, sym: u16) -> (u16, Vec<(u16, u16)>) {
+        if let Some(v) = self.raw_cache.get(&(subset, sym)) {
+            return v.clone();
         }
         let is_pad = sym == self.pad_sym();
         let rep_class = if is_pad {
@@ -384,30 +394,42 @@ impl<'a> PatBuilder<'a> {
             self.sym_rep_class.get(usize::from(sym)).copied()
         };
         let mut next_set: BTreeSet<u16> = BTreeSet::new();
-        let mut sources: Vec<u16> = vec![0];
-        sources.extend(self.raw_sets[usize::from(subset)].iter().copied());
-        for node in sources {
-            if let Some(edges) = self.raw_edges.get(usize::from(node)) {
-                for &(pid, child) in edges.iter() {
-                    let hit = match rep_class {
-                        Some(c) => self
-                            .pred_class
-                            .get(usize::from(pid))
-                            .and_then(|row| row.get(usize::from(c)))
-                            .copied()
-                            .unwrap_or(false),
-                        None => false,
-                    };
-                    if hit {
-                        next_set.insert(child);
+        for &node in &self.raw_sets[usize::from(subset)] {
+            let mut x = usize::from(node);
+            loop {
+                if let Some(edges) = self.raw_edges.get(x) {
+                    for &(pid, child) in edges.iter() {
+                        let hit = match rep_class {
+                            Some(c) => self
+                                .pred_class
+                                .get(usize::from(pid))
+                                .and_then(|row| row.get(usize::from(c)))
+                                .copied()
+                                .unwrap_or(false),
+                            None => false,
+                        };
+                        if hit {
+                            next_set.insert(child);
+                        }
                     }
                 }
+                if x == 0 {
+                    break;
+                }
+                x = self.raw_fail[x];
             }
         }
-        let set: Vec<u16> = next_set.into_iter().collect();
-        let id = self.intern_raw(set);
-        self.raw_cache.insert((subset, sym), id);
-        id
+        // Harvest from the full fail-closed set BEFORE reduction.
+        let mut harvest: Vec<(u16, u16)> = Vec::new();
+        for &node in &next_set {
+            for &rid in &self.raw_term[usize::from(node)] {
+                harvest.push((rid as u16, self.rule_reach[rid as usize]));
+            }
+        }
+        let reduced = reduce_maximal(&next_set, &self.raw_fail);
+        let id = self.intern_raw(reduced);
+        self.raw_cache.insert((subset, sym), (id, harvest.clone()));
+        (id, harvest)
     }
 
     /// Stage simulation for the emitting anchor. `completed` is its
@@ -504,36 +526,20 @@ impl<'a> PatBuilder<'a> {
         fuel.spend(1)?;
         let is_pad = sym == self.pad_sym();
         let (old_raw, mut hist, mut queue) = (state.0, state.1, state.2.clone());
-        let next_raw = self.raw_transition(old_raw, sym);
+        // Harvest completions per natural depth from the raw
+        // transition: rule with reach r completing now belongs to
+        // the anchor queued r positions back (reach 0 = current).
+        let (next_raw, harvest) = self.raw_transition(old_raw, sym);
         let qlen = queue.len();
-
-        // Harvest completions per natural depth (cached per
-        // (subset, sym)): rule with reach r completing now belongs
-        // to the anchor queued r positions back (reach 0 = current).
         let mut fresh: Vec<u16> = Vec::new();
-        if !is_pad {
-            let harvest = match self.harvest_cache.get(&(old_raw, sym)) {
-                Some(h) => h.clone(),
-                None => {
-                    let mut h: Vec<(u16, u16)> = Vec::new();
-                    for &node in &self.raw_sets[usize::from(next_raw)] {
-                        for &rid in &self.raw_term[usize::from(node)] {
-                            h.push((rid as u16, self.rule_reach[rid as usize]));
-                        }
-                    }
-                    self.harvest_cache.insert((old_raw, sym), h.clone());
-                    h
-                }
-            };
-            for (rid16, reach16) in harvest {
-                let reach = usize::from(reach16);
-                if reach == 0 {
-                    fresh.push(rid16);
-                } else if reach <= qlen {
-                    if let Some(e) = queue.get_mut(qlen - reach) {
-                        if e.dec_sig != u16::MAX {
-                            e.completed.push(rid16);
-                        }
+        for (rid16, reach16) in harvest {
+            let reach = usize::from(reach16);
+            if reach == 0 {
+                fresh.push(rid16);
+            } else if reach <= qlen {
+                if let Some(e) = queue.get_mut(qlen - reach) {
+                    if e.dec_sig != u16::MAX {
+                        e.completed.push(rid16);
                     }
                 }
             }
@@ -589,6 +595,38 @@ fn push_node(edges: &mut Vec<Vec<(u16, u16)>>, term: &mut Vec<Vec<u32>>) -> u16 
     (edges.len() - 1) as u16
 }
 
+/// Whether `u` lies on the failure chain of `v` (u == v or a fail
+/// ancestor). Failure links strictly decrease depth, so this terminates.
+fn chain_contains(raw_fail: &[usize], mut v: usize, u: usize) -> bool {
+    loop {
+        if v == u {
+            return true;
+        }
+        if v == 0 {
+            return false;
+        }
+        v = raw_fail[v];
+    }
+}
+
+/// Reduce a fail-closed raw subset to its maximal elements: drop `u`
+/// when another element's failure chain contains it. Their extensions
+/// are all reachable by walking the chain, and their terminals are in
+/// the chain closure, so the reduced set has identical futures.
+/// The empty set canonicalizes to {root} (no active patterns).
+fn reduce_maximal(set: &BTreeSet<u16>, raw_fail: &[usize]) -> Vec<u16> {
+    let nodes: Vec<u16> = set.iter().copied().collect();
+    let reduced: Vec<u16> = nodes
+        .iter()
+        .copied()
+        .filter(|&u| {
+            !nodes
+                .iter()
+                .any(|&v| v != u && chain_contains(raw_fail, usize::from(v), usize::from(u)))
+        })
+        .collect();
+    if reduced.is_empty() { vec![0] } else { reduced }
+}
 
 fn build_pattern_machine(
     program: &Program,
@@ -638,10 +676,7 @@ fn build_pattern_machine(
         .max()
         .unwrap_or(0);
     // Per-rule natural reach for harvest delivery (right_reach <= MAX_CONTEXT <= 16).
-    let rule_reach: Vec<u16> = flat_rules
-        .iter()
-        .map(|r| r.right_reach() as u16)
-        .collect();
+    let rule_reach: Vec<u16> = flat_rules.iter().map(|r| r.right_reach() as u16).collect();
     let pattern_len_total: usize = flat_rules
         .iter()
         .map(|r| 1 + r.backtrack.len() + r.right_reach())
@@ -888,6 +923,47 @@ fn build_pattern_machine(
     }
     let raw_nodes = raw_edges.len();
 
+    // Failure links for the raw trie (BFS, same construction as bt_fail).
+    let mut raw_fail = vec![0usize; raw_nodes];
+    {
+        let mut queue: Vec<usize> = Vec::new();
+        let root_children: Vec<usize> = raw_edges[0]
+            .iter()
+            .map(|&(_, ch)| usize::from(ch))
+            .collect();
+        for ch in root_children {
+            raw_fail[ch] = 0;
+            queue.push(ch);
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let children: Vec<(u16, usize)> = raw_edges[u]
+                .iter()
+                .map(|&(p, c)| (p, usize::from(c)))
+                .collect();
+            for (pid, child) in children {
+                let mut f = raw_fail[u];
+                let target = loop {
+                    if let Some(g) = raw_edges[f]
+                        .iter()
+                        .find(|&&(p, _)| p == pid)
+                        .map(|&(_, c)| usize::from(c))
+                    {
+                        break g;
+                    }
+                    if f == 0 {
+                        break 0;
+                    }
+                    f = raw_fail[f];
+                };
+                raw_fail[child] = target;
+                queue.push(child);
+            }
+        }
+    }
+
     // Backtrack AC trie over effective-stream patterns (stream order).
     let mut bt_edges: Vec<BTreeMap<u16, usize>> = vec![BTreeMap::new()];
     let mut bt_term: Vec<Vec<u32>> = vec![Vec::new()];
@@ -956,13 +1032,13 @@ fn build_pattern_machine(
         dec_bt,
         const_out,
         raw_edges,
+        raw_fail,
         raw_term,
         pred_class,
         sym_rep_class,
         raw_sets: Vec::new(),
         raw_ids: BTreeMap::new(),
         raw_cache: BTreeMap::new(),
-        harvest_cache: BTreeMap::new(),
         bt_edges,
         bt_fail,
         bt_term,
@@ -976,7 +1052,10 @@ fn build_pattern_machine(
         has_single_stages: !stage_single_bodies.is_empty(),
         quotient_class_of: &quotient.class_of,
     };
-    let raw0 = builder.intern_raw(Vec::new());
+    // The empty active set is canonicalized as {root}: the root is
+    // always a (trivial) suffix, and its failure chain is itself, so
+    // root-restart semantics are preserved.
+    let raw0 = builder.intern_raw(vec![0]);
     let hist0 = builder.intern_hist(vec![0]);
 
     // Pre-Moore BFS bound: the unminimized machine may exceed
