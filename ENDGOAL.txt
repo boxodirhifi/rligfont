@@ -1,0 +1,486 @@
+================================================================================
+ENDGOAL.TXT — Terminal Ligature Transducer
+Canonical specification. Source of truth for all agents.
+Version 3.3 — incorporates Phase 0 verification (2026-12-21).
+================================================================================
+
+0. MISSION
+----------
+Give terminal emulators (primary target: Alacritty) programming-ligature and
+contextual-alternate support with near-zero hot-path cost, no general text
+shaper on the hot path, and no rewrite of the terminal's cell grid.
+
+Deliverable: a standalone Rust crate (GSUB -> transducer compiler) plus a
+minimal Alacritty integration. Security is a first-class requirement: fonts
+are untrusted input.
+
+Non-goals: general OpenType shaping, GPOS/kerning, mark positioning, bidi/RTL,
+complex-script shaping.
+
+
+1. VERIFIED GROUND TRUTH
+------------------------
+1a. Font behavior (primary sources: Fira Code CHANGELOG, Monaspace docs,
+    harfrust releases). Do not re-speculate about these.
+
+- Fira Code 1.000 switched from `liga` to `calt` explicitly so the cursor can
+  "step inside" ligatures. v3.0 replaced a single LIG glyph with per-glyph
+  *.spacer. => Output is PER-CELL GLYPH ALTERNATES; advance per cell preserved.
+- Fira Code 4.0 removed 44 individual arrow ligatures, replaced with four
+  universal combinative substitutions: arbitrary-length arrows, underscores,
+  # runs; 100-150% faster shaping. => MAX LENGTH IS UNBOUNDED, not 4.
+- Fira Code ships contextual guards: ligatures disabled in progress bars
+  ([->, [==>), after regex lookahead/lookbehind ((?<==), on !!!! and >>>>,
+  and =/ disabled for PATH=/. => A hand-built pattern list silently drops these.
+- Monaspace texture healing: calt with .left/.right/.both alternates on
+  ORDINARY LETTERS (i, l, m, w). Advances preserved; ink shifts within the
+  cell; radius-1 neighborhood. => "alphabet is ~30 operator symbols" is FALSE.
+- harfrust 0.16.2 tracks HarfBuzz 15.2.0, MSRV 1.85, built on fontations.
+  Pure Rust. => The "big C dependency" objection is dead.
+
+1b. Crate API (verified locally by Phase 0 probe against the pinned crate).
+    These are facts, not assumptions. Do not "correct" them from memory.
+
+- read-fonts = "=0.47.0". crates.io latest stable, published 2026-11-10,
+  MSRV 1.85.
+- font-types 0.12.7 is pulled in TRANSITIVELY. It is NOT version-locked to
+  read-fonts. Access it only via `read_fonts::types`
+  (read-fonts-0.47.0/src/lib.rs:101 `pub extern crate font_types as types;`).
+  NEVER add font-types as a direct dependency.
+- SingleSubst exposes Format1-4 (generated_gsub.rs:281-286). Formats 3/4 are
+  ISO/IEC 14496-22:2026 (F3: Offset32 coverage + Int24 delta; F4: Offset32
+  coverage + GlyphId24[]), unconditional, no feature gate.
+- ChainedSequenceContext exposes Format1-5 (generated_layout.rs:3708-3714).
+  SequenceContext (type 5) exposes Format1-6 (lines 2469-2476).
+  CoverageTable and ClassDef each expose Format1-4 (:1175, :1501).
+  Formats beyond the Microsoft OT spec are the same ISO 24-bit extension.
+- GlyphId is u32 (font-types-0.12.7/src/glyph_id.rs:149). GlyphId16 is u16
+  (:16). GlyphId24 also exists. CoverageTable::get -> Option<u32>;
+  ClassDef::get -> u32.
+- gsub.lookup_list() -> Result<SubstitutionLookupList, ReadError>, i.e.
+  SelectedLookupList::Original(LookupList) | Extended(LookupList2)
+  (gsub.rs:71,92; layout/header.rs:65-70). Exposes .lookup_count(),
+  .lookups() -> LayoutOffsetArray with .len()/.get()/.iter().
+  GSUB v1.2 extended 32-bit offsets exist; script_list()/feature_list()/
+  lookup_list() already resolve the selected (32-bit-preferred) path.
+- SubstitutionSubtables INCLUDES EmptyExtension (gsub.rs:128).
+  SubstitutionLookup::subtables() DOES auto-unwrap Extension type 7
+  (gsub.rs:149-213; Subtables::get/iter at layout.rs:60-109).
+  Unknown lookup type -> Err(InvalidFormat). Never hand-walk type 7.
+- FontRef::gsub()/maxp()/gdef() all return Result<_, ReadError> via
+  TableProvider (table_provider.rs:322,166,314), NOT Option.
+  selected_maxp() (:176) -> SelectedMaxp::num_glyphs() -> u32 for
+  >65535-glyph fonts. Gdef::glyph_class_def() -> Option<Result<ClassDef,_>>.
+- Chain-context accessors: Format3 -> backtrack_coverages(),
+  input_coverages(), lookahead_coverages(), seq_lookup_records()
+  (positions 3565/3590/3615/3631). Formats 1/2 expose only rule sets
+  (chained_seq_rule_sets() / chained_class_seq_rule_sets()); records live on
+  the rules. SequenceLookupRecord -> sequence_index(), lookup_list_index().
+- Selection path: ScriptList::select, Script::default_lang_sys() ->
+  Option<Result<LangSys>>, LangSys::feature_index_for_tag(&FeatureList, Tag),
+  FeatureList::get, Feature::lookup_list_indices().
+
+1c. Probe measurements (examples/probe.rs, installed fonts).
+
+- FiraCodeNerdFontMono-Regular.ttf: num_glyphs 12402; GSUB lookups 403;
+  raw types {1:268, 2:1, 3:1, 4:4, 6:129}; effective kinds after unwrap
+  {single:268, chain_contextual:129, ligature:4, multiple:1, alternate:1};
+  582 subtables; ChainContext formats {1:90, 2:11, 3:207};
+  SingleSubst formats {1:119, 2:149}; SequenceContext {} (none).
+  script latn (index 3), default LangSys 58 features; calt index 1 with
+  101 lookups, all in range; liga/clig/rlig NOT in that LangSys.
+- CascadiaCodeNF-Regular.otf: 304 lookups; ChainContext {1:95, 2:1, 3:203};
+  SequenceContext {3:3}; calt/rlig resolve.
+- DroidSansFallbackFull.ttf: raw {7:1} -> {"single":1}. Proves subtables()
+  auto-unwraps type 7 end to end.
+- NO installed font uses raw type 7 in calt or ISO formats 4/5/6.
+  => Every reject arm is currently UNTESTED. Crafted fixtures required.
+- The installed corpus is Nerd-Font-PATCHED. 12402 glyphs is far above
+  upstream Fira Code. The ligature/multiple/alternate lookups may be patcher
+  artifacts. Do not draw upstream per-font conclusions from patched fonts.
+
+
+2. LOCKED ARCHITECTURE
+----------------------
+Do not re-derive or re-litigate these.
+
+A1. Engine = left-to-right deterministic Mealy transducer.
+    step(state, class) -> (variant_gid, next_state).
+    The "left context" is the POST-SUBSTITUTION state, not raw neighbor
+    classes. f(cell, class(left), class(right)) over RAW neighbors is
+    structurally unable to express Fira Code's unbounded runs.
+A2. Lookahead lives IN THE STATE as a bounded delayed-output window.
+    NEVER pass lookahead as a step() argument — that makes the transition
+    table |classes|^(K+1) and defeats the one-array-index step.
+A3. Load-time compilation of GSUB into the transducer. Minimized via
+    Moore-style fixed-point partition refinement. Hopcroft is overkill.
+A4. Font is source of truth. No hand-maintained dictionaries.
+A5. harfrust is a gated cold-miss oracle only. Never on the hot path.
+A6. Resolve at draw time over visible rows only. No persistent resolved
+    layer, no invalidation graph. Least state wins.
+A7. Eligibility/prefilter masks derived from the font's GSUB coverages, not
+    hardcoded ASCII operators (Monaspace triggers on letters).
+A8. Break mask applied at draw time (cursor, selection, style, wrap, wide).
+A9. Scrollback immutable; oracle results memoized by run content, bounded LRU.
+A10. Static/preloaded atlas per font/size/style; async worker; budgeted upload.
+A11. Extend crossfont with glyph-ID rasterization. Do NOT replace crossfont.
+A12. Damage expanded by font-specific max ink overhang; global
+     background-before-text draw pass.
+A13. State resets at every visual row boundary, including soft wraps.
+
+Meta-principle: the winning design has the LEAST STATE. State is what makes
+edits, reflow, selection, and cursor hard. Every correctness bug found in
+review was a state bug.
+
+
+3. COMPILER SPEC
+----------------
+3a. Crates
+    read-fonts = "=0.47.0" (exact pin). Use read_fonts::types re-export.
+    Do NOT add font-types separately. Internal `type Gid = u16`; all
+    conversions in one shim file.
+
+3b. Format acceptance (capability boundary, NOT a spec claim)
+    Accept: SingleSubst Format1|Format2.
+            ChainedSequenceContext Format1|Format2|Format3.
+            SequenceContext Format1|Format2|Format3.
+    Reject: everything else, with a typed UnsupportedFormat error.
+    Rationale: the higher formats are ISO 24-bit/Offset32 extensions; their
+    GIDs exceed Gid=u16 and no shipping programming font uses them.
+    Do NOT import Format4/5/6 type names. Match 1|2|3 plus a `_` guard arm.
+    The guard compiles regardless of how many variants the crate exposes.
+
+3c. GID policy
+    GlyphId is u32. Every conversion via checked u16::try_from(gid.to_u32()).
+    Use selected_maxp().num_glyphs(). If > u16::MAX, DISABLE ligatures for
+    that font with a typed reason. Never silently truncate.
+
+3d. Traversal
+    ScriptList -> selected Script -> default LangSys -> FeatureList ->
+    LookupList, sorted ascending (stage order). Include
+    required_feature_index when != 0xFFFF.
+    Extension type 7 auto-unwraps via subtables(). Never hand-walk it.
+    Handle SelectedLookupList::Original and ::Extended in one accessor.
+    Handle EmptyExtension as a no-op skip.
+
+3e. Type 5 (plain SequenceContext) is IN SCOPE
+    Cascadia has reachable SequenceContext Format3. Do NOT blanket-reject
+    Contextual. Handle formats 1-3; it is the same IR minus
+    backtrack/lookahead. Confirm reachability from enabled features.
+
+3f. IR conventions (lock these; models disagreed and got them wrong)
+    - Backtrack arrays are stored NEAREST-FIRST in the font: index 0 is the
+      cell immediately before input[0]. STORE AS-IS. DO NOT REVERSE.
+      Document the convention on the IR type and prove it with a guard
+      fixture (e.g. (?<==). Reversing silently breaks every guard.
+    - input[0] is the anchor. For Formats 1/2 the rule's input sequence
+      starts at the SECOND glyph; the anchor comes from the coverage /
+      input class set.
+    - lookahead[0] is immediately after the last input cell.
+    - ClassDef class 0 = "every glyph not listed". Represent as a complement
+      predicate. NEVER materialize 0..=65535.
+    - A rule with an EMPTY action list is an `ignore sub` guard: it matches
+      first and BLOCKS. Preserve first-match-wins in (subtable, rule) order.
+      Losing this silently re-enables ligatures the font author disabled.
+    - sequence_index > 0 is a bounded deferred write of depth
+      max(sequence_index), NOT a fatal error. Same structure as the
+      lookahead buffer.
+    - Coverage stored as SORTED RANGES, not flat glyph lists. Format1/2
+      coverages are natively ranges and can be large; flat expansion is the
+      allocation blowup SR-1/SR-2 warn about.
+
+3g. Two graphs — do not conflate
+    CALL graph: SequenceLookupRecord edges. A cycle means recursive nesting
+    -> Oracle (HarfBuzz caps nesting depth).
+    DATA-FLOW graph: a lookup's output glyph becomes matchable by its own
+    backtrack -> carry state (Tier 2). This is what produces unbounded runs.
+    Tarjan SCC must be ITERATIVE (explicit stack). Recursive strongconnect
+    can stack-overflow on a crafted deep graph.
+
+3h. LookupFlag
+    RIGHT_TO_LEFT 0x01, IGNORE_BASE_GLYPHS 0x02, IGNORE_LIGATURES 0x04,
+    IGNORE_MARKS 0x08, USE_MARK_FILTERING_SET 0x10, mark-attachment-class in
+    the high byte. IGNORE_MARKS overrides mark-attachment/filtering.
+    Do NOT implement skip-iterators. Terminal base cells carry no GDEF marks
+    (they live in CellExtra::zerowidth). Add gdef_class != Base to the break
+    mask; skip flags collapse to identity on a mark-free base stream.
+    IGNORE_BASE_GLYPHS / IGNORE_LIGATURES intersecting the reachable closure
+    -> Oracle for that run. Document why, so nobody "fixes" it later.
+
+3i. FeatureVariations
+    Variable fonts (Monaspace) can substitute the feature table under a
+    ConditionSet. Compile per (font, normalized coords). v1 MAY reject
+    active variations with a typed error rather than silently compiling the
+    default instance.
+
+3j. Routing is PER-LOOKUP, never per-font
+    Fonts mix calt spacers and liga merges. The probe confirms Fira Code NF
+    carries ligature/multiple/alternate lookups alongside 129 chain lookups.
+    LigatureSubst (4) / MultipleSubst (2) are outside the per-cell path.
+    ReverseChainSingleSubst (8) is real (Iosevka); handle or route.
+
+3k. Minimization
+    Moore fixed-point. Signature = (output row, successor block per input
+    class). Iterate to stable. Hard state cap; bail to Oracle if exceeded.
+    Glyph quotient: one pass over membership signatures across all predicate
+    sets; glyphs with different outputs must stay distinct.
+
+3l. Fuel covers ALL phases
+    Per-lookup/rule/record fuel meters extraction only. The expensive phases
+    are the GLYPH QUOTIENT and MOORE REFINEMENT (O(states x classes x
+    rounds)). Decrement fuel there too, or a crafted font burns CPU in a
+    phase the budget does not watch.
+
+
+4. RUNTIME SPEC
+---------------
+- Resolve at draw time, visible rows only. No persistent resolved layer.
+- Fused iterator over RAW cells BEFORE Alacritty's empty-cell/wide-spacer
+  filter. Bounded ring buffer of lookahead+1. No full-row materialization.
+- Break mask (reset state to INIT) on: row change, WRAPLINE, style/face
+  change, WIDE_CHAR / WIDE_CHAR_SPACER, GDEF class != Base, firewall glyph.
+  Colors alone do NOT break.
+- State NEVER carries across a soft wrap. A wrapped ----> is two independent
+  segments. Policy constant BREAK_AT_WRAP if revisiting; validate visually
+  against Kitty.
+- Hot path = one array index. NO hot-path memo. Memoize only the oracle path.
+- Oracle: harfrust with identical features/script/direction, cluster level
+  monotone characters. Capped invocations per frame; bounded LRU; overflow
+  falls back to plain glyphs.
+
+
+5. RASTERIZATION SPEC
+---------------------
+Patch crossfont: add get_glyph_by_index(font_key, size, gid). Do NOT replace
+crossfont with skrifa/swash. Do NOT mix rasterizers between base and
+alternate glyphs (visible hinting/AA seams). Same load flags and render mode
+as the char path, globally.
+
+Cache key: enum { Char(char), Gid(u32) }. RasterizedGlyph.character becomes a
+sentinel/Option for variants.
+
+Native APIs (all already glyph-index based internally):
+- FreeType: FT_Load_Glyph(face, gid, flags). Bypass FT_Get_Char_Index.
+- CoreText: CTFontDrawGlyphs + CTFontGetBoundingRectsForGlyphs.
+  NEVER CTFontCreatePathForGlyph (loses native smoothing; alternates render
+  thinner than neighbors).
+- DirectWrite: CreateGlyphRunAnalysis -> GetAlphaTextureBounds ->
+  CreateAlphaTexture. NEVER GetGlyphRunOutline.
+
+Validate gid < num_glyphs before any native call. A GID is only meaningful
+inside the exact face whose GSUB emitted it; never run font fallback on a
+raw GID.
+
+
+6. RENDERING / DAMAGE / ATLAS
+-----------------------------
+- Alacritty's quad is already built from the glyph ink box, not the cell rect
+  (verify against vendored version). "No ink clipping" is mostly already true.
+- Damage: expand dirty rects by per-font max_left/right/top/bottom overhang
+  computed from rasterized bboxes. Fira Code less_bar_greater.liga has
+  LSB -1824 at advance 1200 = 1.52 cells; Alacritty's +-1 cell expansion is
+  insufficient.
+- Global background-before-text pass. Per-batch background passes can
+  overpaint earlier batches' overflow ink when the atlas texture changes.
+- Atlas padding for linear filtering; hinting changes ink bounds per size.
+- Preload: background worker owns its own rasterizer (FreeType faces are not
+  thread-safe). Generation counter discards stale jobs on zoom/font change.
+  Sort by glyph height descending for shelf-packing. UI thread drains with a
+  hard per-frame budget (e.g. 0.5 ms or 16 glyphs). Draw base glyphs until
+  alternates arrive. Preload only the reachable alternate closure, bounded
+  by MAX_CLOSURE.
+
+
+7. SECURITY REQUIREMENTS (SR)
+-----------------------------
+Threat model:
+- Malicious font file (installed via package/theme/repo-bundled font;
+  fontconfig fallback picks it). Assets: process integrity (rasterizer),
+  availability (compiler).
+- Malicious terminal output (any process prints escape sequences / long
+  operator runs). Assets: availability (oracle path, damage, atlas).
+- Both combined.
+Non-goal: defending against an attacker who already has root or controls the
+font install path.
+
+KEY: the RCE surface is the RASTERIZER, not the compiler. read-fonts is a
+parser (no hinting bytecode, no outlines). FreeType/CoreText/DirectWrite
+execute hinting and parse outlines. We WIDEN that surface by rasterizing
+arbitrary GIDs emitted by GSUB, including glyphs normal cmap text would never
+touch. A malicious font can hide a payload in a glyph only reachable via
+calt. Treat rasterization as the untrusted boundary; the compiler is a DoS
+boundary.
+
+SR-1 Parser hardening
+- Zero panics on font-controlled data. No unwrap/expect/indexing in the
+  extraction path; typed errors everywhere. BAN Box::leak.
+- Checked arithmetic everywhere (GID delta, offsets, casts). Reject on
+  overflow; never wrap silently. SingleSubst Format1 delta math must be
+  checked, not `as u16`.
+- Iterative graph algorithms only. Recursive Tarjan/DFS can stack-overflow.
+- Cap BEFORE allocate. Every Vec::with_capacity(n) where n derives from font
+  tables must check n <= CAP first.
+
+SR-2 Resource budgets (deterministic fuel, not wall-clock)
+  MAX_LOOKUPS   = 4096
+  MAX_RULES     = 16384
+  MAX_STATES    = 4096
+  MAX_CLASSES   = 1024
+  MAX_CLOSURE   = 2048
+  MAX_CONTEXT   = 16
+  COMPILE_FUEL  = 5_000_000   (op counter, not Instant)
+- Fuel decremented per rule/step/refinement iteration AND per quotient /
+  Moore round (see 3l). Exhaustion -> Tier::Disabled (plain cmap rendering),
+  NOT oracle.
+- Caps checked before expanding coverage/class-0 complements or cartesian
+  products. Never build the product then check its size.
+
+SR-3 Runtime (text is attacker-controlled)
+- step must be O(1) worst case (single table index). No per-cell hashing, no
+  allocation.
+- Oracle invocations capped per frame (e.g. <= 8 runs); excess -> plain
+  glyphs. Oracle buffer length capped. Memo is a bounded LRU.
+- Per-row work budget; long homogeneous runs must not be superlinear.
+
+SR-4 Rasterization / FFI (the RCE boundary)
+- Validate gid < num_glyphs before any FT/CT/DW call.
+- Cap bitmap dimensions (<= 4x cell width/height, absolute px cap). Reject
+  glyphs exceeding cap. Cap ink-overhang used for damage expansion.
+- Validate pitch/width/rows consistency; checked multiply for buffer sizes;
+  copy with bounds. Never trust slot->bitmap.buffer length.
+- All unsafe confined to the crossfont backend shim; document invariants per
+  block.
+- Atlas byte budget per (font,size); eviction; generation counters.
+
+SR-5 Isolation (recommended, v1.1)
+- Raster worker in a subprocess: Linux seccomp-bpf + RLIMIT_AS/CPU, no
+  fs/network; Windows job object + restricted token; macOS sandbox profile.
+  Worker gets font bytes + GID list, returns bitmaps only.
+
+SR-6 HashDoS
+- Attacker-controlled keys (glyph/class signatures) -> BTreeMap or std
+  HashMap (randomized SipHash). FxHash/rustc-hash ONLY for internal trusted
+  indices, never font-derived keys.
+
+SR-7 Supply chain & kill switch
+- Pin exact versions; cargo-deny + cargo-audit in CI; minimal deps; no build
+  scripts touching font data; no runtime network.
+- Config kill switch: ligatures = off | on, default OFF until the security
+  gate passes. On any compile error/cap/fuel exhaustion -> silently degrade
+  to plain rendering, log once.
+
+SR-8 Security gate (definition of done before default-on)
+1. cargo-fuzz targets: (a) font bytes -> analyze, (b) font bytes + text ->
+   compile+resolve, (c) raster path on real+mutated fonts. Assert: no panic,
+   termination, memory cap. ASan/UBSan where supported.
+2. Corpus: upstream Fira Code / JetBrains Mono / Cascadia / Iosevka /
+   Monaspace, PLUS the patched Nerd Font variants, PLUS truncated /
+   offset-corrupted / oversized variants.
+3. Miri on the safe compiler core (FFI excluded).
+4. Differential vs harfrust for correctness (separate from security).
+5. 24h fuzz clean + caps proven enforced by tests that deliberately exceed
+   each cap + every reject arm exercised by a crafted fixture.
+
+
+8. TESTING
+----------
+proptest properties:
+- Prefix determinism / metamorphic radius: output at i depends only on
+  glyphs[..=i+R]. CONSTRUCT the mutated input; do not prop_filter.
+- Break invariance: injecting a break at k does not change outputs before k;
+  resets state at k.
+- Fast-path equivalence: inline transducer == harfrust for tier-1/2 fonts.
+  Tier-3 divergence is NOT a failure.
+- Quotient bisimulation: glyphs placed in the same class produce equal output
+  on any continuation.
+- State equivalence: prefixes reaching the same minimized state + identical
+  suffix = identical output.
+
+Generators: relevant alphabet only (~200 gids), never the full cmap.
+arb_rule_context (materialize each rule's context verbatim, then mutate one
+position) is the highest-value generator. Runs with geometric length.
+Deterministic sweep: every alphabet char repeated 1..=68 times (exceeds
+HB_MAX_CONTEXT_LENGTH=64) to catch threshold guards.
+insta snapshots of the compiled model per font.
+
+CRAFTED FIXTURES (Phase 1, not Phase 5): no installed font exercises the
+reject paths. Build minimal synthetic fonts for: raw type 7 in calt, ISO
+formats (SingleSubst 3/4, ChainContext 4/5, SequenceContext 4/5/6,
+Coverage/ClassDef 3/4), each cap overflow, malformed offsets, a deep lookup
+chain (iterative-Tarjan proof), a self-feeding data-flow lookup, and a guard
+that proves backtrack ordering.
+
+Fuzzing: cargo-fuzz on font bytes. See SR-8.
+
+
+9. REJECTED PATHS (do not propose)
+----------------------------------
+- Bitplane trie as primary matcher.
+- Dense LUT of any size (alphabet + length assumptions dead).
+- Aho-Corasick / DFA / trie walking as the primary engine.
+- Rolling hash. Pattern-parallel bitap. Segment tree of transducers.
+- GPU-side matching.
+- Global leftmost-longest tiling (replaced by Mealy carry state).
+- Span side-tables / decoration overlays / multi-cell sprites.
+- Resolve-at-VT-write-time (taxes the bulk-output path).
+- Hand-maintained dictionaries; hardcoded ASCII operator masks.
+- Replacing crossfont with skrifa/swash; mixing rasterizers.
+- CTFontCreatePathForGlyph / GetGlyphRunOutline.
+- Hopcroft minimization.
+- Carrying state across WRAPLINE.
+- Hot-path memoization of the transducer step.
+- Implementing LookupFlag skip-iterators.
+- font-types as a direct dependency (use read_fonts::types).
+- Importing Format4/5/6 type names (use 1|2|3 + guard arm).
+- Blanket-rejecting type 5 SequenceContext (Cascadia uses it).
+- Expanding coverage/class tables to flat 0..=65535 lists.
+- Recursive Tarjan/DFS.
+- FxHash/rustc-hash on font-derived keys.
+- Box::leak anywhere in the extraction path.
+
+
+10. BUILD PHASES
+----------------
+Phase 0: verify crate API + probe. COMPLETE (2026-12-21).
+Phase 1: GSUB walker + two graphs + glyph quotient + Moore minimizer +
+         runtime machine. Standalone crate, no terminal dependency.
+         Includes crafted reject fixtures.
+Phase 2: crossfont FFI patch (FT/CT/DW GID loading) + cache key enum.
+Phase 3: Alacritty resolved-cell iterator adapter (ring buffer, break mask).
+Phase 4: async atlas preload worker + generation channel + budgeted drain.
+Phase 5: proptest harness + harfrust differential + cargo-fuzz security gate.
+
+Module layout (Phase 1):
+  src/extract.rs  sole owner of read_fonts types; all version churn here
+  src/ir.rs       owned IR: Gid=u16, sorted-range coverage, class-0
+                  complement, rules, records, flags, guard order preserved
+  src/dag.rs      iterative Tarjan; CALL graph and DATA-FLOW graph
+  src/classes.rs  glyph quotient; BTreeMap/std HashMap, never FxHash
+  src/moore.rs    fixed-point refinement; MAX_STATES + fuel
+  src/compile.rs  orchestration ONLY
+  src/machine.rs  runtime table + step(); ZERO allocation, no font types,
+                  independently fuzzable
+  src/lib.rs      public entry, Tier, caps/fuel constants
+
+
+11. OPEN ITEMS
+--------------
+Verified in Phase 0 (closed): Format4/5 existence, SelectedLookupList,
+EmptyExtension, subtables() auto-unwrap, Result-vs-Option, accessor names,
+font-types pairing.
+
+Still open:
+- Upstream (UNPATCHED) font corpus. Installed fonts are Nerd-Font-patched;
+  12402 glyphs is not upstream Fira Code. Obtain upstream Fira Code,
+  JetBrains Mono, Iosevka, Monaspace before per-font conclusions.
+- Per-font GSUB classification (JetBrains Mono, Cascadia, Iosevka, Commit
+  Mono) still unmeasured upstream.
+- Whether Cascadia's 3 SequenceContext subtables are reachable from
+  calt/rlig specifically. Confirm, then handle.
+- WRAPLINE reset policy: validate visually against Kitty with a wrapped
+  ---->.
+- crossfont's current GlyphKey / Rasterize shape (Phase 2).
+
+================================================================================
+END OF ENDGOAL.TXT
+================================================================================

@@ -1,0 +1,12 @@
+# cargo-deny config (SR-7): licenses + bans for the pinned dependency tree.
+# read-fonts/font-types are Apache-2.0/MIT; keep them the only licenses.
+[licenses]
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "deny"
+highlight = "all"
+
+[advisories]
+yanked = "deny"
