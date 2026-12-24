@@ -4,10 +4,11 @@
 //!
 //! Machine construction (Phase 1c, pattern-state):
 //! - Raw stream: an Aho-Corasick subset over (anchor + input-extra +
-//!   lookahead) patterns only, padded with wildcards to depth R+1 so
-//!   completions for the emitting anchor are the depth-(R+1) terminals
-//!   harvested at emission time. State count grows with total pattern
-//!   length, not with the class alphabet^window.
+//!   lookahead) patterns only, terminating at each pattern's natural
+//!   depth; completions for an anchor are harvested per depth into the
+//!   pending queue (a depth-r rule belongs to the anchor r slots back).
+//!   State count grows with total pattern length, not with the class
+//!   alphabet^window.
 //! - Left context (locked A1): backtrack is evaluated against a
 //!   quotiented resolved-output summary — a backtrack-AC subset state
 //!   over the *effective* (post-substitution) stream, transitioned at
@@ -197,10 +198,16 @@ struct Built {
     right_r: usize,
 }
 
-const WILD: u16 = u16::MAX;
+/// Pending anchor queue entry: decided signature of its raw glyph
+/// (MAX for pad sentinels) and harvested rule completions.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Entry {
+    dec_sig: u16,
+    completed: Vec<u16>,
+}
 
-/// BFS machine state: (raw AC subset, backtrack summary, pending dec_sigs).
-type BuilderState = (u16, u16, Vec<u16>);
+/// BFS machine state: (raw AC subset, backtrack summary, pending queue).
+type BuilderState = (u16, u16, Vec<Entry>);
 
 /// Diagnostic counters populated by the builder even when it bails
 /// (step-0 three-factor breakdown: subsets / hist / queue / total).
@@ -221,7 +228,7 @@ fn fill_partial(
     partial.raw_subsets = builder_raw;
     partial.hist_count = builder_hist;
     partial.states_seen = states.len();
-    let mut queues: BTreeSet<&Vec<u16>> = BTreeSet::new();
+    let mut queues: BTreeSet<&Vec<Entry>> = BTreeSet::new();
     for st in states {
         queues.insert(&st.2);
     }
@@ -232,6 +239,9 @@ struct PatBuilder<'a> {
     program: &'a Program,
     stages: Vec<StageRef<'a>>,
     flat_rules: Vec<&'a Rule>,
+    /// Per rule: right reach (input_extra + lookahead), i.e. the
+    /// natural depth minus one at which its raw pattern terminates.
+    rule_reach: Vec<u16>,
     /// Per input symbol: decided-signature id of its representative glyph.
     sym_decided: Vec<u16>,
     right_r: usize,
@@ -242,16 +252,17 @@ struct PatBuilder<'a> {
     /// const_out[rid][action_idx][stage_proj] — verified constant at
     /// routing time (see compile.rs pre-checks).
     const_out: Vec<Vec<Vec<ConstOut>>>,
-    // Raw AC over padded (anchor+right) patterns, subset construction.
-    // Edge labels are predicate ids; WILD matches any symbol incl. pad.
+    // Raw AC over unpadded (anchor+right) patterns, subset construction.
+    // Edge labels are predicate ids; a terminal node means its rule's
+    // raw pattern completed at this symbol.
     raw_edges: Vec<Vec<(u16, u16)>>,
-    raw_depth: Vec<u16>,
     raw_term: Vec<Vec<u32>>,
     pred_class: Vec<Vec<bool>>,
     sym_rep_class: Vec<u16>,
     raw_sets: Vec<Vec<u16>>,
     raw_ids: BTreeMap<Vec<u16>, u16>,
-    raw_cache: BTreeMap<(u16, u16), (u16, Vec<u32>)>,
+    raw_cache: BTreeMap<(u16, u16), u16>,
+    harvest_cache: BTreeMap<(u16, u16), Vec<(u16, u16)>>,
     // Backtrack AC over the effective stream (subset, by bt_sig).
     bt_edges: Vec<BTreeMap<u16, usize>>,
     bt_fail: Vec<usize>,
@@ -359,12 +370,12 @@ impl<'a> PatBuilder<'a> {
         id
     }
 
-    /// Raw AC subset transition over padded patterns. Returns the
-    /// stored subset (terminals harvested out) and the rule ids whose
-    /// padded pattern terminates at this symbol (anchor emitting now).
-    fn raw_transition(&mut self, subset: u16, sym: u16) -> (u16, Vec<u32>) {
-        if let Some(v) = self.raw_cache.get(&(subset, sym)) {
-            return v.clone();
+    /// Raw AC subset transition over unpadded patterns: active
+    /// pattern prefixes after consuming `sym` (WILD-free since 1c
+    /// step 1; terminals stay in the subset for harvesting).
+    fn raw_transition(&mut self, subset: u16, sym: u16) -> u16 {
+        if let Some(&id) = self.raw_cache.get(&(subset, sym)) {
+            return id;
         }
         let is_pad = sym == self.pad_sym();
         let rep_class = if is_pad {
@@ -378,18 +389,14 @@ impl<'a> PatBuilder<'a> {
         for node in sources {
             if let Some(edges) = self.raw_edges.get(usize::from(node)) {
                 for &(pid, child) in edges.iter() {
-                    let hit = if pid == WILD {
-                        true
-                    } else {
-                        match rep_class {
-                            Some(c) => self
-                                .pred_class
-                                .get(usize::from(pid))
-                                .and_then(|row| row.get(usize::from(c)))
-                                .copied()
-                                .unwrap_or(false),
-                            None => false,
-                        }
+                    let hit = match rep_class {
+                        Some(c) => self
+                            .pred_class
+                            .get(usize::from(pid))
+                            .and_then(|row| row.get(usize::from(c)))
+                            .copied()
+                            .unwrap_or(false),
+                        None => false,
                     };
                     if hit {
                         next_set.insert(child);
@@ -397,20 +404,10 @@ impl<'a> PatBuilder<'a> {
                 }
             }
         }
-        let terminal_depth = self.right_r as u16 + 1;
-        let mut completions: Vec<u32> = Vec::new();
-        let mut stored: Vec<u16> = Vec::new();
-        for node in next_set {
-            if self.raw_depth[usize::from(node)] == terminal_depth {
-                completions.extend(self.raw_term[usize::from(node)].iter().copied());
-            } else {
-                stored.push(node);
-            }
-        }
-        let next_id = self.intern_raw(stored);
-        let result = (next_id, completions);
-        self.raw_cache.insert((subset, sym), result.clone());
-        result
+        let set: Vec<u16> = next_set.into_iter().collect();
+        let id = self.intern_raw(set);
+        self.raw_cache.insert((subset, sym), id);
+        id
     }
 
     /// Stage simulation for the emitting anchor. `completed` is its
@@ -507,40 +504,76 @@ impl<'a> PatBuilder<'a> {
         fuel.spend(1)?;
         let is_pad = sym == self.pad_sym();
         let (old_raw, mut hist, mut queue) = (state.0, state.1, state.2.clone());
-        let (next_raw, mut completions) = self.raw_transition(old_raw, sym);
-        completions.sort_unstable();
-        completions.dedup();
-        let completed16: Vec<u16> = completions
-            .iter()
-            .map(|&r| u16::try_from(r).unwrap_or(u16::MAX))
-            .collect();
+        let next_raw = self.raw_transition(old_raw, sym);
+        let qlen = queue.len();
 
-        let mut out = IDENTITY_GID;
+        // Harvest completions per natural depth (cached per
+        // (subset, sym)): rule with reach r completing now belongs
+        // to the anchor queued r positions back (reach 0 = current).
+        let mut fresh: Vec<u16> = Vec::new();
+        if !is_pad {
+            let harvest = match self.harvest_cache.get(&(old_raw, sym)) {
+                Some(h) => h.clone(),
+                None => {
+                    let mut h: Vec<(u16, u16)> = Vec::new();
+                    for &node in &self.raw_sets[usize::from(next_raw)] {
+                        for &rid in &self.raw_term[usize::from(node)] {
+                            h.push((rid as u16, self.rule_reach[rid as usize]));
+                        }
+                    }
+                    self.harvest_cache.insert((old_raw, sym), h.clone());
+                    h
+                }
+            };
+            for (rid16, reach16) in harvest {
+                let reach = usize::from(reach16);
+                if reach == 0 {
+                    fresh.push(rid16);
+                } else if reach <= qlen {
+                    if let Some(e) = queue.get_mut(qlen - reach) {
+                        if e.dec_sig != u16::MAX {
+                            e.completed.push(rid16);
+                        }
+                    }
+                }
+            }
+        }
+
         if self.right_r == 0 {
+            let mut out = IDENTITY_GID;
             if !is_pad {
+                fresh.sort_unstable();
+                fresh.dedup();
                 let dec = self.sym_decided[usize::from(sym)];
-                let (o, eff_bt) = self.simulate(dec, &completed16, hist);
+                let (o, eff_bt) = self.simulate(dec, &fresh, hist);
                 out = o;
                 hist = self.hist_transition_bt(hist, eff_bt);
             }
             return Ok((out, (next_raw, hist, Vec::new())));
         }
 
-        // Append the current glyph (or a PAD sentinel as a virtual
-        // glyph at flush), then emit the oldest slot when the queue
-        // exceeds R: its padded patterns complete exactly now. This
-        // keeps flush of rows shorter than R correct — emitting on
-        // the first pad would lose long-reach completions whose
-        // padded terminals have not been reached yet.
+        // Append current glyph (or PAD sentinel at flush), then emit
+        // the oldest slot when the queue exceeds R: its completions
+        // are all harvested by now. Pad sentinels pop as identity.
         if is_pad {
-            queue.push(u16::MAX);
+            queue.push(Entry {
+                dec_sig: u16::MAX,
+                completed: Vec::new(),
+            });
         } else {
-            queue.push(self.sym_decided[usize::from(sym)]);
+            queue.push(Entry {
+                dec_sig: self.sym_decided[usize::from(sym)],
+                completed: fresh,
+            });
         }
+        let mut out = IDENTITY_GID;
         if queue.len() > self.right_r {
-            let dec = queue.remove(0);
-            if dec != u16::MAX {
-                let (o, eff_bt) = self.simulate(dec, &completed16, hist);
+            let entry = queue.remove(0);
+            if entry.dec_sig != u16::MAX {
+                let mut completed = entry.completed;
+                completed.sort_unstable();
+                completed.dedup();
+                let (o, eff_bt) = self.simulate(entry.dec_sig, &completed, hist);
                 out = o;
                 hist = self.hist_transition_bt(hist, eff_bt);
             }
@@ -550,24 +583,18 @@ impl<'a> PatBuilder<'a> {
     }
 }
 
-fn push_node(
-    edges: &mut Vec<Vec<(u16, u16)>>,
-    depth: &mut Vec<u16>,
-    term: &mut Vec<Vec<u32>>,
-    d: u16,
-) -> u16 {
+fn push_node(edges: &mut Vec<Vec<(u16, u16)>>, term: &mut Vec<Vec<u32>>) -> u16 {
     edges.push(Vec::new());
-    depth.push(d);
     term.push(Vec::new());
     (edges.len() - 1) as u16
 }
+
 
 fn build_pattern_machine(
     program: &Program,
     _compiled: &[bool],
     stages: &[u16],
     quotient: &Quotient,
-    _right_r_param: usize,
     caps: &Caps,
     fuel: &mut Fuel,
     partial: &mut PartialStats,
@@ -610,6 +637,11 @@ fn build_pattern_machine(
         .map(|r| r.right_reach())
         .max()
         .unwrap_or(0);
+    // Per-rule natural reach for harvest delivery (right_reach <= MAX_CONTEXT <= 16).
+    let rule_reach: Vec<u16> = flat_rules
+        .iter()
+        .map(|r| r.right_reach() as u16)
+        .collect();
     let pattern_len_total: usize = flat_rules
         .iter()
         .map(|r| 1 + r.backtrack.len() + r.right_reach())
@@ -820,19 +852,15 @@ fn build_pattern_machine(
         const_out.push(per_action);
     }
 
-    // Raw AC trie over padded (anchor + right) patterns: depth-0 anchor
-    // pred, then right preds, then wildcards to depth R+1.
+    // Raw AC trie over unpadded (anchor + right) patterns.
     let mut raw_edges: Vec<Vec<(u16, u16)>> = vec![Vec::new()];
-    let mut raw_depth: Vec<u16> = vec![0];
     let mut raw_term: Vec<Vec<u32>> = vec![Vec::new()];
-    let target_depth = right_r as u16 + 1;
     for rid in 0..n_rules {
         fuel.spend(1)?;
         let mut node: u16 = 0;
         let insert = |pid: u16,
                       node: &mut u16,
                       raw_edges: &mut Vec<Vec<(u16, u16)>>,
-                      raw_depth: &mut Vec<u16>,
                       raw_term: &mut Vec<Vec<u32>>| {
             *node = match raw_edges[usize::from(*node)]
                 .iter()
@@ -841,8 +869,7 @@ fn build_pattern_machine(
             {
                 Some(ch) => ch,
                 None => {
-                    let d = raw_depth[usize::from(*node)] + 1;
-                    let ch = push_node(raw_edges, raw_depth, raw_term, d);
+                    let ch = push_node(raw_edges, raw_term);
                     raw_edges[usize::from(*node)].push((pid, ch));
                     ch
                 }
@@ -852,26 +879,10 @@ fn build_pattern_machine(
             anchor_pred_ids[rid],
             &mut node,
             &mut raw_edges,
-            &mut raw_depth,
             &mut raw_term,
         );
         for &pid in &right_pred_ids[rid] {
-            insert(
-                pid,
-                &mut node,
-                &mut raw_edges,
-                &mut raw_depth,
-                &mut raw_term,
-            );
-        }
-        while raw_depth[usize::from(node)] < target_depth {
-            insert(
-                WILD,
-                &mut node,
-                &mut raw_edges,
-                &mut raw_depth,
-                &mut raw_term,
-            );
+            insert(pid, &mut node, &mut raw_edges, &mut raw_term);
         }
         raw_term[usize::from(node)].push(rid as u32);
     }
@@ -936,6 +947,7 @@ fn build_pattern_machine(
         program,
         stages: stage_refs,
         flat_rules,
+        rule_reach,
         sym_decided,
         right_r,
         n_syms,
@@ -944,13 +956,13 @@ fn build_pattern_machine(
         dec_bt,
         const_out,
         raw_edges,
-        raw_depth,
         raw_term,
         pred_class,
         sym_rep_class,
         raw_sets: Vec::new(),
         raw_ids: BTreeMap::new(),
         raw_cache: BTreeMap::new(),
+        harvest_cache: BTreeMap::new(),
         bt_edges,
         bt_fail,
         bt_term,
@@ -1442,7 +1454,6 @@ fn compile_inner(
         &compiled,
         &stages,
         &quotient,
-        right_r,
         caps,
         fuel,
         &mut partial,
