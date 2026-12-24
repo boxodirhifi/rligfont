@@ -1,0 +1,2221 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compilation orchestration ONLY (ENDGOAL §10): routing → graphs →
+//! quotient → window machine construction → Moore minimization → tier.
+//!
+//! Machine construction (Phase 1c, pattern-state):
+//! - Raw stream: an Aho-Corasick subset over (anchor + input-extra +
+//!   lookahead) patterns only, padded with wildcards to depth R+1 so
+//!   completions for the emitting anchor are the depth-(R+1) terminals
+//!   harvested at emission time. State count grows with total pattern
+//!   length, not with the class alphabet^window.
+//! - Left context (locked A1): backtrack is evaluated against a
+//!   quotiented resolved-output summary — a backtrack-AC subset state
+//!   over the *effective* (post-substitution) stream, transitioned at
+//!   each emission by the emitted glyph's backtrack signature. Depth
+//!   is the maximum backtrack length; self-feeding run rules therefore
+//!   become cycles in this summary state. The summary is keyed by
+//!   backtrack-predicate satisfaction, never by raw glyph tuples.
+//! - Pending anchors carry only their (stage-projection,
+//!   backtrack-signature) id; lookahead lives in the subset/queue
+//!   state (A2). Moore refinement then minimizes the BFS machine.
+//!
+//! Semantics notes: stage evaluation at emission is sequential over
+//! the anchor value (guards block their stage, first match wins);
+//! `sequence_index > 0` deferred writes, anchors unreachable from raw
+//! cmap input, and non-constant record outputs route per-lookup to
+//! the Oracle at compile time (never in the hot path).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::classes::Quotient;
+use crate::ir::{Gid, LookupBody, Pred, Program, Rule, apply_single};
+use crate::machine::{IDENTITY_GID, Machine};
+use crate::{CompileError, Fuel, MAX_CLASSES, MAX_CLOSURE, MAX_CONTEXT, MAX_LOOKUPS, Tier};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleRoute {
+    pub lookup: u16,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelStats {
+    pub num_glyphs: u32,
+    pub closure_size: usize,
+    pub compiled_lookups: usize,
+    pub oracle_lookups: usize,
+    pub rules_compiled: usize,
+    pub n_states: usize,
+    pub n_classes: usize,
+    pub backtrack_radius: usize,
+    pub right_radius: usize,
+    pub dataflow_self_feed_lookups: usize,
+    /// Aho-Corasick trie nodes over backtrack patterns (pattern-state).
+    pub ac_nodes: usize,
+    /// Sum over compiled rules of (1 + backtrack + right reach).
+    pub pattern_len_total: usize,
+    /// BFS states before Moore minimization.
+    pub unminimized_states: usize,
+    /// Reachable left-context (backtrack summary) states seen in BFS.
+    pub left_summaries: usize,
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledModel {
+    pub tier: Tier,
+    pub machine: Option<Machine>,
+    pub stats: ModelStats,
+    pub oracle_routes: Vec<OracleRoute>,
+}
+
+struct Caps {
+    max_states: usize,
+    max_classes: usize,
+    max_relevant: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps {
+            max_states: crate::MAX_STATES,
+            max_classes: MAX_CLASSES,
+            max_relevant: 16384,
+        }
+    }
+}
+
+fn disabled_model(reason: String, stats: ModelStats, routes: Vec<OracleRoute>) -> CompiledModel {
+    let mut stats = stats;
+    stats.disabled_reason = Some(reason);
+    CompiledModel {
+        tier: Tier::Disabled,
+        machine: None,
+        stats,
+        oracle_routes: routes,
+    }
+}
+
+/// Compile raw font bytes. Resource failures degrade to a Disabled/Oracle
+/// model (SR-2/SR-7: plain rendering, log the reason); unsupported or
+/// malformed formats are typed errors.
+pub fn compile_font(font_bytes: &[u8]) -> Result<CompiledModel, CompileError> {
+    let mut fuel = Fuel::new(crate::COMPILE_FUEL);
+    match crate::extract::extract(font_bytes, &mut fuel) {
+        Ok(program) => compile_inner(program, &mut fuel, &Caps::default()),
+        Err(CompileError::TooManyGlyphs(n)) => Ok(disabled_model(
+            format!("num_glyphs {n} exceeds u16 range"),
+            ModelStats::default(),
+            vec![],
+        )),
+        Err(CompileError::NoEnabledFeatures) => Ok(disabled_model(
+            "no enabled GSUB features".into(),
+            ModelStats::default(),
+            vec![],
+        )),
+        Err(CompileError::FuelExhausted) => Ok(disabled_model(
+            "compile fuel exhausted".into(),
+            ModelStats::default(),
+            vec![],
+        )),
+        Err(CompileError::CapExceeded(what)) => Ok(disabled_model(
+            format!("cap exceeded: {what}"),
+            ModelStats::default(),
+            vec![],
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Compile an owned IR program (tests, Phase 2+ callers).
+pub fn compile_program(program: Program) -> Result<CompiledModel, CompileError> {
+    let mut fuel = Fuel::new(crate::COMPILE_FUEL);
+    compile_inner(program, &mut fuel, &Caps::default())
+}
+
+#[cfg(test)]
+pub(crate) fn compile_program_with(
+    program: Program,
+    fuel_total: u64,
+    max_states: usize,
+    max_classes: usize,
+) -> Result<CompiledModel, CompileError> {
+    let mut fuel = Fuel::new(fuel_total);
+    compile_inner(
+        program,
+        &mut fuel,
+        &Caps {
+            max_states,
+            max_classes,
+            max_relevant: 16384,
+        },
+    )
+}
+
+/// Phase 1c pattern-state builder (ENDGOAL A1):
+/// - Raw AC subset over (anchor + input-extra + lookahead) patterns
+///   only, padded with wildcards to depth R+1 so completions for the
+///   emitting anchor are exactly the depth-(R+1) terminals harvested
+///   at emission time.
+/// - Backtrack is evaluated against a quotiented resolved-output
+///   summary: a backtrack-AC subset state over the *effective*
+///   (post-substitution) stream, transitioned at each emission by the
+///   emitted glyph's backtrack signature. Depth = max backtrack
+///   length; the summary is keyed by predicate satisfaction, never by
+///   raw glyph tuples.
+/// - Queue entries are (stage-projection, bt-signature) ids of pending
+///   raw glyphs, needed at emission for the stage simulation and the
+///   unchanged-case bt transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstOut {
+    Identity,
+    Gid(Gid),
+}
+
+enum StageRef<'a> {
+    Single(&'a LookupBody),
+    Contextual(Vec<u32>),
+}
+
+struct Built {
+    next: Vec<u16>,
+    out: Vec<u16>,
+    /// Input-symbol alphabet size before pad (raw-signature symbols).
+    n_syms: u16,
+    /// quotient class -> raw signature symbol.
+    sym_of_class: Vec<u16>,
+    ac_nodes: usize,
+    pattern_len_total: usize,
+    unminimized: usize,
+    /// Reachable backtrack-summary (hist) states seen during BFS.
+    left_summaries: usize,
+    /// Right reach of the built attempt (machine output delay).
+    right_r: usize,
+}
+
+const WILD: u16 = u16::MAX;
+
+/// BFS machine state: (raw AC subset, backtrack summary, pending dec_sigs).
+type BuilderState = (u16, u16, Vec<u16>);
+
+struct PatBuilder<'a> {
+    program: &'a Program,
+    stages: Vec<StageRef<'a>>,
+    flat_rules: Vec<&'a Rule>,
+    /// Per input symbol: decided-signature id of its representative glyph.
+    sym_decided: Vec<u16>,
+    right_r: usize,
+    n_syms: u16,
+    stage_reps: Vec<Gid>,
+    dec_stage: Vec<u16>,
+    dec_bt: Vec<u16>,
+    /// const_out[rid][action_idx][stage_proj] — verified constant at
+    /// routing time (see compile.rs pre-checks).
+    const_out: Vec<Vec<Vec<ConstOut>>>,
+    // Raw AC over padded (anchor+right) patterns, subset construction.
+    // Edge labels are predicate ids; WILD matches any symbol incl. pad.
+    raw_edges: Vec<Vec<(u16, u16)>>,
+    raw_depth: Vec<u16>,
+    raw_term: Vec<Vec<u32>>,
+    pred_class: Vec<Vec<bool>>,
+    sym_rep_class: Vec<u16>,
+    raw_sets: Vec<Vec<u16>>,
+    raw_ids: BTreeMap<Vec<u16>, u16>,
+    raw_cache: BTreeMap<(u16, u16), (u16, Vec<u32>)>,
+    // Backtrack AC over the effective stream (subset, by bt_sig).
+    bt_edges: Vec<BTreeMap<u16, usize>>,
+    bt_fail: Vec<usize>,
+    bt_term: Vec<Vec<u32>>,
+    bt_sig_rep_class: Vec<u16>,
+    bt_sig_of_class: Vec<u16>,
+    hist_sets: Vec<Vec<u16>>,
+    hist_ids: BTreeMap<Vec<u16>, u16>,
+    hist_matched: Vec<Vec<u64>>,
+    hist_cache: BTreeMap<(u16, u16), u16>,
+    matched_words: usize,
+    has_single_stages: bool,
+    quotient_class_of: &'a [u16],
+}
+
+fn bit_set(bits: &[u64], rid: u32) -> bool {
+    let w = (rid / 64) as usize;
+    match bits.get(w) {
+        Some(word) => word & (1u64 << (rid % 64)) != 0,
+        None => false,
+    }
+}
+
+impl<'a> PatBuilder<'a> {
+    fn pad_sym(&self) -> u16 {
+        self.n_syms
+    }
+
+    fn bt_sig_of_gid(&self, gid: Gid) -> u16 {
+        let class = self
+            .quotient_class_of
+            .get(usize::from(gid))
+            .copied()
+            .unwrap_or(0);
+        self.bt_sig_of_class
+            .get(usize::from(class))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn intern_hist(&mut self, set: Vec<u16>) -> u16 {
+        if let Some(&id) = self.hist_ids.get(&set) {
+            return id;
+        }
+        let id = self.hist_sets.len() as u16;
+        let mut matched = vec![0u64; self.matched_words];
+        for &node in &set {
+            if let Some(terms) = self.bt_term.get(usize::from(node)) {
+                for &rid in terms {
+                    let w = (rid / 64) as usize;
+                    if let Some(word) = matched.get_mut(w) {
+                        *word |= 1u64 << (rid % 64);
+                    }
+                }
+            }
+        }
+        self.hist_matched.push(matched);
+        self.hist_sets.push(set.clone());
+        self.hist_ids.insert(set, id);
+        id
+    }
+
+    fn hist_transition_bt(&mut self, hist: u16, bt_sig: u16) -> u16 {
+        if let Some(&id) = self.hist_cache.get(&(hist, bt_sig)) {
+            return id;
+        }
+        let class = self.bt_sig_rep_class[usize::from(bt_sig)];
+        let current = self.hist_sets[usize::from(hist)].clone();
+        let mut next_set: BTreeSet<u16> = BTreeSet::from([0]);
+        for v in current {
+            if let Some(edges) = self.bt_edges.get(usize::from(v)) {
+                for (&pid, &child) in edges.iter() {
+                    let hit = self
+                        .pred_class
+                        .get(usize::from(pid))
+                        .and_then(|row| row.get(usize::from(class)))
+                        .copied()
+                        .unwrap_or(false);
+                    if hit {
+                        let mut x = child;
+                        loop {
+                            next_set.insert(x as u16);
+                            if x == 0 {
+                                break;
+                            }
+                            x = self.bt_fail[x];
+                        }
+                    }
+                }
+            }
+        }
+        let set: Vec<u16> = next_set.into_iter().collect();
+        let id = self.intern_hist(set);
+        self.hist_cache.insert((hist, bt_sig), id);
+        id
+    }
+
+    fn intern_raw(&mut self, set: Vec<u16>) -> u16 {
+        if let Some(&id) = self.raw_ids.get(&set) {
+            return id;
+        }
+        let id = self.raw_sets.len() as u16;
+        self.raw_sets.push(set.clone());
+        self.raw_ids.insert(set, id);
+        id
+    }
+
+    /// Raw AC subset transition over padded patterns. Returns the
+    /// stored subset (terminals harvested out) and the rule ids whose
+    /// padded pattern terminates at this symbol (anchor emitting now).
+    fn raw_transition(&mut self, subset: u16, sym: u16) -> (u16, Vec<u32>) {
+        if let Some(v) = self.raw_cache.get(&(subset, sym)) {
+            return v.clone();
+        }
+        let is_pad = sym == self.pad_sym();
+        let rep_class = if is_pad {
+            None
+        } else {
+            self.sym_rep_class.get(usize::from(sym)).copied()
+        };
+        let mut next_set: BTreeSet<u16> = BTreeSet::new();
+        let mut sources: Vec<u16> = vec![0];
+        sources.extend(self.raw_sets[usize::from(subset)].iter().copied());
+        for node in sources {
+            if let Some(edges) = self.raw_edges.get(usize::from(node)) {
+                for &(pid, child) in edges.iter() {
+                    let hit = if pid == WILD {
+                        true
+                    } else {
+                        match rep_class {
+                            Some(c) => self
+                                .pred_class
+                                .get(usize::from(pid))
+                                .and_then(|row| row.get(usize::from(c)))
+                                .copied()
+                                .unwrap_or(false),
+                            None => false,
+                        }
+                    };
+                    if hit {
+                        next_set.insert(child);
+                    }
+                }
+            }
+        }
+        let terminal_depth = self.right_r as u16 + 1;
+        let mut completions: Vec<u32> = Vec::new();
+        let mut stored: Vec<u16> = Vec::new();
+        for node in next_set {
+            if self.raw_depth[usize::from(node)] == terminal_depth {
+                completions.extend(self.raw_term[usize::from(node)].iter().copied());
+            } else {
+                stored.push(node);
+            }
+        }
+        let next_id = self.intern_raw(stored);
+        let result = (next_id, completions);
+        self.raw_cache.insert((subset, sym), result.clone());
+        result
+    }
+
+    /// Stage simulation for the emitting anchor. `completed` is its
+    /// sorted harvested rule list (raw patterns that matched);
+    /// backtrack is checked against the effective-stream summary
+    /// `hist`. Returns (output gid or IDENTITY, effective bt_sig).
+    fn simulate(&self, dec_sig: u16, completed: &[u16], hist: u16) -> (u16, u16) {
+        let stage_proj = self.dec_stage[usize::from(dec_sig)];
+        let fallback_bt = self.dec_bt[usize::from(dec_sig)];
+        if completed.is_empty() && !self.has_single_stages {
+            return (IDENTITY_GID, fallback_bt);
+        }
+        let mut val: Gid = self
+            .stage_reps
+            .get(usize::from(stage_proj))
+            .copied()
+            .unwrap_or(0);
+        let mut changed = false;
+        let empty_matched: &[u64] = &[];
+        let matched: &[u64] = match self.hist_matched.get(usize::from(hist)) {
+            Some(m) => m.as_slice(),
+            None => empty_matched,
+        };
+        for stage in &self.stages {
+            match stage {
+                StageRef::Single(body) => {
+                    if let Some(o) = apply_single(body, val) {
+                        val = o;
+                        changed = true;
+                    }
+                }
+                StageRef::Contextual(rule_ids) => {
+                    for &rid in rule_ids {
+                        let rid16 = u16::try_from(rid).unwrap_or(u16::MAX);
+                        if completed.binary_search(&rid16).is_err() {
+                            continue;
+                        }
+                        let Some(rule) = self.flat_rules.get(rid as usize).copied() else {
+                            continue;
+                        };
+                        // Completions imply the raw anchor matched; only
+                        // test the anchor on an evolved value.
+                        if changed && !rule.anchor.matches(&self.program.class_defs, val) {
+                            continue;
+                        }
+                        if !rule.backtrack.is_empty() && !bit_set(matched, rid) {
+                            continue;
+                        }
+                        if rule.actions.is_empty() {
+                            break; // guard blocks this stage only
+                        }
+                        for (ai, a) in rule.actions.iter().enumerate() {
+                            if a.sequence_index != 0 {
+                                continue; // routed to Oracle at compile time
+                            }
+                            let Some(Some(target)) =
+                                self.program.lookups.get(usize::from(a.lookup))
+                            else {
+                                continue;
+                            };
+                            if changed {
+                                if let Some(o) = apply_single(&target.body, val) {
+                                    val = o;
+                                }
+                            } else if let Some(ConstOut::Gid(g)) = self
+                                .const_out
+                                .get(rid as usize)
+                                .and_then(|v| v.get(ai))
+                                .and_then(|v| v.get(usize::from(stage_proj)))
+                            {
+                                val = *g;
+                                changed = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if changed {
+            let bt = self.bt_sig_of_gid(val);
+            (val, bt)
+        } else {
+            (IDENTITY_GID, fallback_bt)
+        }
+    }
+
+    fn transition(
+        &mut self,
+        state: &BuilderState,
+        sym: u16,
+        fuel: &mut Fuel,
+    ) -> Result<(u16, BuilderState), CompileError> {
+        fuel.spend(1)?;
+        let is_pad = sym == self.pad_sym();
+        let (old_raw, mut hist, mut queue) = (state.0, state.1, state.2.clone());
+        let (next_raw, mut completions) = self.raw_transition(old_raw, sym);
+        completions.sort_unstable();
+        completions.dedup();
+        let completed16: Vec<u16> = completions
+            .iter()
+            .map(|&r| u16::try_from(r).unwrap_or(u16::MAX))
+            .collect();
+
+        let mut out = IDENTITY_GID;
+        if self.right_r == 0 {
+            if !is_pad {
+                let dec = self.sym_decided[usize::from(sym)];
+                let (o, eff_bt) = self.simulate(dec, &completed16, hist);
+                out = o;
+                hist = self.hist_transition_bt(hist, eff_bt);
+            }
+            return Ok((out, (next_raw, hist, Vec::new())));
+        }
+
+        // Append the current glyph (or a PAD sentinel as a virtual
+        // glyph at flush), then emit the oldest slot when the queue
+        // exceeds R: its padded patterns complete exactly now. This
+        // keeps flush of rows shorter than R correct — emitting on
+        // the first pad would lose long-reach completions whose
+        // padded terminals have not been reached yet.
+        if is_pad {
+            queue.push(u16::MAX);
+        } else {
+            queue.push(self.sym_decided[usize::from(sym)]);
+        }
+        if queue.len() > self.right_r {
+            let dec = queue.remove(0);
+            if dec != u16::MAX {
+                let (o, eff_bt) = self.simulate(dec, &completed16, hist);
+                out = o;
+                hist = self.hist_transition_bt(hist, eff_bt);
+            }
+            fuel.spend(1)?;
+        }
+        Ok((out, (next_raw, hist, queue)))
+    }
+}
+
+fn push_node(
+    edges: &mut Vec<Vec<(u16, u16)>>,
+    depth: &mut Vec<u16>,
+    term: &mut Vec<Vec<u32>>,
+    d: u16,
+) -> u16 {
+    edges.push(Vec::new());
+    depth.push(d);
+    term.push(Vec::new());
+    (edges.len() - 1) as u16
+}
+
+fn build_pattern_machine(
+    program: &Program,
+    _compiled: &[bool],
+    stages: &[u16],
+    quotient: &Quotient,
+    _right_r_param: usize,
+    caps: &Caps,
+    fuel: &mut Fuel,
+) -> Result<Built, CompileError> {
+    let n_classes = quotient.n_classes;
+    if n_classes == 0 {
+        return Err(CompileError::CapExceeded("classes"));
+    }
+
+    // Flatten stage rules in (stage, subtable, rule) order.
+    let mut stage_refs: Vec<StageRef<'_>> = Vec::new();
+    let mut flat_rules: Vec<&Rule> = Vec::new();
+    let mut stage_single_bodies: Vec<&LookupBody> = Vec::new();
+    for &li in stages {
+        let Some(Some(l)) = program.lookups.get(usize::from(li)) else {
+            continue;
+        };
+        match &l.body {
+            LookupBody::Single(_) => {
+                stage_single_bodies.push(&l.body);
+                stage_refs.push(StageRef::Single(&l.body));
+            }
+            LookupBody::Contextual(subs) => {
+                let mut ids = Vec::new();
+                for sub in subs {
+                    for rule in sub {
+                        ids.push(flat_rules.len() as u32);
+                        flat_rules.push(rule);
+                    }
+                }
+                stage_refs.push(StageRef::Contextual(ids));
+            }
+            _ => {}
+        }
+    }
+    let n_rules = flat_rules.len();
+    let matched_words = n_rules.div_ceil(64);
+    let right_r = flat_rules
+        .iter()
+        .map(|r| r.right_reach())
+        .max()
+        .unwrap_or(0);
+    let pattern_len_total: usize = flat_rules
+        .iter()
+        .map(|r| 1 + r.backtrack.len() + r.right_reach())
+        .sum();
+    fuel.spend(pattern_len_total as u64)?;
+
+    // Distinct-predicate registry (backtrack, right, anchor preds).
+    let mut preds: Vec<Pred> = Vec::new();
+    fn pred_id(pred: &Pred, preds: &mut Vec<Pred>) -> u16 {
+        if let Some(p) = preds.iter().position(|q| q == pred) {
+            return p as u16;
+        }
+        preds.push(pred.clone());
+        (preds.len() - 1) as u16
+    }
+    let mut bt_pred_ids: Vec<Vec<u16>> = Vec::with_capacity(n_rules);
+    let mut right_pred_ids: Vec<Vec<u16>> = Vec::with_capacity(n_rules);
+    let mut anchor_pred_ids: Vec<u16> = Vec::with_capacity(n_rules);
+    for rule in &flat_rules {
+        bt_pred_ids.push(
+            rule.backtrack
+                .iter()
+                .rev()
+                .map(|p| pred_id(p, &mut preds))
+                .collect(),
+        );
+        right_pred_ids.push(
+            rule.input_extra
+                .iter()
+                .chain(rule.lookahead.iter())
+                .map(|p| pred_id(p, &mut preds))
+                .collect(),
+        );
+        anchor_pred_ids.push(pred_id(&rule.anchor, &mut preds));
+    }
+    let n_cl = usize::from(n_classes);
+    fuel.spend(
+        (preds.len() as u64)
+            .checked_mul(n_cl as u64)
+            .ok_or(CompileError::FuelExhausted)?,
+    )?;
+    let pred_class: Vec<Vec<bool>> = preds
+        .iter()
+        .map(|p| {
+            (0..n_classes)
+                .map(|c| {
+                    quotient
+                        .reps
+                        .get(usize::from(c))
+                        .is_some_and(|&g| p.matches(&program.class_defs, g))
+                })
+                .collect()
+        })
+        .collect();
+
+    // Backtrack signatures per class (over distinct bt preds only).
+    let bt_pred_list: Vec<u16> = {
+        let mut v: Vec<u16> = bt_pred_ids.iter().flatten().copied().collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let mut bt_sig_map: BTreeMap<Vec<bool>, u16> = BTreeMap::new();
+    let mut bt_sig_of_class: Vec<u16> = Vec::with_capacity(n_cl);
+    let mut bt_sig_rep_class: Vec<u16> = Vec::new();
+    for c in 0..n_classes {
+        let sig: Vec<bool> = bt_pred_list
+            .iter()
+            .map(|&pid| pred_class[pid as usize][usize::from(c)])
+            .collect();
+        let next = bt_sig_rep_class.len() as u16;
+        let id = *bt_sig_map.entry(sig).or_insert_with(|| {
+            bt_sig_rep_class.push(c);
+            next
+        });
+        bt_sig_of_class.push(id);
+    }
+
+    // Stage-only projections per class.
+    let mut stage_map: BTreeMap<Vec<u16>, u16> = BTreeMap::new();
+    let mut stage_reps: Vec<Gid> = Vec::new();
+    let mut stage_of_class: Vec<u16> = Vec::with_capacity(n_cl);
+    for c in 0..n_classes {
+        let g = quotient.reps[usize::from(c)];
+        let sig: Vec<u16> = stage_single_bodies
+            .iter()
+            .map(|b| crate::ir::apply_single(b, g).unwrap_or(IDENTITY_GID))
+            .collect();
+        let next = stage_reps.len() as u16;
+        let id = *stage_map.entry(sig).or_insert_with(|| {
+            stage_reps.push(g);
+            next
+        });
+        stage_of_class.push(id);
+    }
+    let n_stage = stage_reps.len();
+
+    // Raw classes and input symbols: (stage, predicate-membership vector).
+    let raw_classes: BTreeSet<u16> = if program.raw_glyphs.is_empty() {
+        (0..n_classes).collect()
+    } else {
+        program
+            .raw_glyphs
+            .iter()
+            .filter_map(|&g| quotient.class_of.get(usize::from(g)).copied())
+            .collect()
+    };
+    let mut sym_map: BTreeMap<(u16, Vec<bool>), u16> = BTreeMap::new();
+    let mut sym_of_class: Vec<u16> = vec![u16::MAX; n_cl];
+    let mut sym_rep_class: Vec<u16> = Vec::new();
+    for &c in &raw_classes {
+        let membership: Vec<bool> = preds
+            .iter()
+            .enumerate()
+            .map(|(pid, _)| pred_class[pid][usize::from(c)])
+            .collect();
+        let key = (stage_of_class[usize::from(c)], membership);
+        let next = sym_rep_class.len() as u16;
+        let id = *sym_map.entry(key).or_insert_with(|| {
+            sym_rep_class.push(c);
+            next
+        });
+        sym_of_class[usize::from(c)] = id;
+    }
+    {
+        let zero_class = quotient.class_of.first().copied().unwrap_or(0);
+        let other_sym = sym_of_class
+            .get(usize::from(zero_class))
+            .copied()
+            .unwrap_or(0);
+        for s in sym_of_class.iter_mut() {
+            if *s == u16::MAX {
+                *s = other_sym;
+            }
+        }
+    }
+    let n_syms = sym_rep_class.len() as u16;
+
+    // Decided signatures per symbol: (stage_proj, bt_sig) interned.
+    let mut dec_map: BTreeMap<(u16, u16), u16> = BTreeMap::new();
+    let mut dec_stage: Vec<u16> = Vec::new();
+    let mut dec_bt: Vec<u16> = Vec::new();
+    let mut sym_decided: Vec<u16> = Vec::with_capacity(sym_rep_class.len());
+    for &c in &sym_rep_class {
+        let key = (
+            stage_of_class[usize::from(c)],
+            bt_sig_of_class[usize::from(c)],
+        );
+        let next = dec_stage.len() as u16;
+        let id = *dec_map.entry(key).or_insert_with(|| {
+            dec_stage.push(key.0);
+            dec_bt.push(key.1);
+            next
+        });
+        sym_decided.push(id);
+    }
+
+    // Constant record outputs per (rule, action, stage_proj), computed
+    // over raw classes matching the anchor pred. Non-constant values
+    // were routed to the Oracle before this build (see compile.rs);
+    // defensively bail to Oracle if one slips through.
+    let raw_class_vec: Vec<u16> = raw_classes.iter().copied().collect();
+    let mut const_out: Vec<Vec<Vec<ConstOut>>> = Vec::with_capacity(n_rules);
+    for (rid, rule) in flat_rules.iter().enumerate() {
+        let mut per_action: Vec<Vec<ConstOut>> = Vec::new();
+        for a in &rule.actions {
+            let mut per_stage: Vec<ConstOut> = vec![ConstOut::Identity; n_stage];
+            if a.sequence_index == 0 {
+                let Some(Some(target)) = program.lookups.get(usize::from(a.lookup)) else {
+                    per_action.push(per_stage);
+                    continue;
+                };
+                for (sp, slot) in per_stage.iter_mut().enumerate() {
+                    let mut seen: Option<ConstOut> = None;
+                    for &c in &raw_class_vec {
+                        if stage_of_class[usize::from(c)] as usize != sp {
+                            continue;
+                        }
+                        if !pred_class[anchor_pred_ids[rid] as usize][usize::from(c)] {
+                            continue;
+                        }
+                        let g = quotient.reps[usize::from(c)];
+                        let eff = match crate::ir::apply_single(&target.body, g) {
+                            Some(o) => ConstOut::Gid(o),
+                            None => ConstOut::Identity,
+                        };
+                        match &seen {
+                            None => seen = Some(eff),
+                            Some(ConstOut::Gid(aa)) => {
+                                if !matches!(eff, ConstOut::Gid(bb) if bb == *aa) {
+                                    return Err(CompileError::StatesExceeded);
+                                }
+                            }
+                            Some(ConstOut::Identity) => {
+                                if matches!(eff, ConstOut::Gid(_)) {
+                                    return Err(CompileError::StatesExceeded);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = seen {
+                        *slot = v;
+                    }
+                }
+            }
+            per_action.push(per_stage);
+        }
+        const_out.push(per_action);
+    }
+
+    // Raw AC trie over padded (anchor + right) patterns: depth-0 anchor
+    // pred, then right preds, then wildcards to depth R+1.
+    let mut raw_edges: Vec<Vec<(u16, u16)>> = vec![Vec::new()];
+    let mut raw_depth: Vec<u16> = vec![0];
+    let mut raw_term: Vec<Vec<u32>> = vec![Vec::new()];
+    let target_depth = right_r as u16 + 1;
+    for rid in 0..n_rules {
+        fuel.spend(1)?;
+        let mut node: u16 = 0;
+        let insert = |pid: u16,
+                      node: &mut u16,
+                      raw_edges: &mut Vec<Vec<(u16, u16)>>,
+                      raw_depth: &mut Vec<u16>,
+                      raw_term: &mut Vec<Vec<u32>>| {
+            *node = match raw_edges[usize::from(*node)]
+                .iter()
+                .find(|&&(p, _)| p == pid)
+                .map(|&(_, ch)| ch)
+            {
+                Some(ch) => ch,
+                None => {
+                    let d = raw_depth[usize::from(*node)] + 1;
+                    let ch = push_node(raw_edges, raw_depth, raw_term, d);
+                    raw_edges[usize::from(*node)].push((pid, ch));
+                    ch
+                }
+            };
+        };
+        insert(
+            anchor_pred_ids[rid],
+            &mut node,
+            &mut raw_edges,
+            &mut raw_depth,
+            &mut raw_term,
+        );
+        for &pid in &right_pred_ids[rid] {
+            insert(
+                pid,
+                &mut node,
+                &mut raw_edges,
+                &mut raw_depth,
+                &mut raw_term,
+            );
+        }
+        while raw_depth[usize::from(node)] < target_depth {
+            insert(
+                WILD,
+                &mut node,
+                &mut raw_edges,
+                &mut raw_depth,
+                &mut raw_term,
+            );
+        }
+        raw_term[usize::from(node)].push(rid as u32);
+    }
+    let raw_nodes = raw_edges.len();
+
+    // Backtrack AC trie over effective-stream patterns (stream order).
+    let mut bt_edges: Vec<BTreeMap<u16, usize>> = vec![BTreeMap::new()];
+    let mut bt_term: Vec<Vec<u32>> = vec![Vec::new()];
+    for (rid, pat) in bt_pred_ids.iter().enumerate() {
+        if pat.is_empty() {
+            continue;
+        }
+        let mut node = 0usize;
+        for &pid in pat {
+            let next = match bt_edges[node].get(&pid) {
+                Some(&n) => n,
+                None => {
+                    bt_edges.push(BTreeMap::new());
+                    bt_term.push(Vec::new());
+                    let n = bt_edges.len() - 1;
+                    bt_edges[node].insert(pid, n);
+                    n
+                }
+            };
+            node = next;
+        }
+        bt_term[node].push(rid as u32);
+    }
+    let n_nodes = bt_edges.len();
+    let mut bt_fail = vec![0usize; n_nodes];
+    {
+        let mut queue: Vec<usize> = Vec::new();
+        let root_children: Vec<usize> = bt_edges[0].values().copied().collect();
+        for ch in root_children {
+            bt_fail[ch] = 0;
+            queue.push(ch);
+        }
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let children: Vec<(u16, usize)> = bt_edges[u].iter().map(|(&p, &c)| (p, c)).collect();
+            for (pid, child) in children {
+                let mut f = bt_fail[u];
+                let target = loop {
+                    if let Some(&g) = bt_edges[f].get(&pid) {
+                        break g;
+                    }
+                    if f == 0 {
+                        break 0;
+                    }
+                    f = bt_fail[f];
+                };
+                bt_fail[child] = target;
+                queue.push(child);
+            }
+        }
+    }
+    let ac_nodes = raw_nodes + bt_edges.len();
+
+    let mut builder = PatBuilder {
+        program,
+        stages: stage_refs,
+        flat_rules,
+        sym_decided,
+        right_r,
+        n_syms,
+        stage_reps,
+        dec_stage,
+        dec_bt,
+        const_out,
+        raw_edges,
+        raw_depth,
+        raw_term,
+        pred_class,
+        sym_rep_class,
+        raw_sets: Vec::new(),
+        raw_ids: BTreeMap::new(),
+        raw_cache: BTreeMap::new(),
+        bt_edges,
+        bt_fail,
+        bt_term,
+        bt_sig_rep_class,
+        bt_sig_of_class,
+        hist_sets: Vec::new(),
+        hist_ids: BTreeMap::new(),
+        hist_matched: Vec::new(),
+        hist_cache: BTreeMap::new(),
+        matched_words,
+        has_single_stages: !stage_single_bodies.is_empty(),
+        quotient_class_of: &quotient.class_of,
+    };
+    let raw0 = builder.intern_raw(Vec::new());
+    let hist0 = builder.intern_hist(vec![0]);
+
+    // Pre-Moore BFS bound: the unminimized machine may exceed
+    // MAX_STATES (Moore merges states), so BFS is capped at 8x and the
+    // post-Moore table is asserted against MAX_STATES by the Moore
+    // cap itself (minimize returns StatesExceeded above it, which the
+    // reach-retry loop turns into per-lookup Oracle routing).
+    // MAX_STATES itself is never raised.
+    let bfs_cap = caps.max_states.saturating_mul(8).max(1);
+    let mut states: Vec<BuilderState> = vec![(raw0, hist0, Vec::new())];
+    let mut state_id: BTreeMap<BuilderState, u16> = BTreeMap::new();
+    state_id.insert(states[0].clone(), 0);
+    let mut next_flat: Vec<u16> = Vec::new();
+    let mut out_flat: Vec<u16> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < states.len() {
+        let state = states[cursor].clone();
+        for sym in 0..=n_syms {
+            let (out, next_key) = builder.transition(&state, sym, fuel)?;
+            out_flat.push(out);
+            let nid = match state_id.get(&next_key) {
+                Some(&id) => id,
+                None => {
+                    if states.len() >= bfs_cap {
+                        return Err(CompileError::StatesExceeded);
+                    }
+                    let id = states.len() as u16;
+                    state_id.insert(next_key.clone(), id);
+                    states.push(next_key);
+                    id
+                }
+            };
+            next_flat.push(nid);
+        }
+        cursor += 1;
+    }
+    let left_summaries = builder.hist_sets.len();
+    Ok(Built {
+        next: next_flat,
+        out: out_flat,
+        n_syms,
+        sym_of_class,
+        ac_nodes,
+        pattern_len_total,
+        unminimized: states.len(),
+        left_summaries,
+        right_r,
+    })
+}
+
+fn compile_inner(
+    program: Program,
+    fuel: &mut Fuel,
+    caps: &Caps,
+) -> Result<CompiledModel, CompileError> {
+    let mut stats = ModelStats {
+        num_glyphs: program.num_glyphs,
+        ..Default::default()
+    };
+    if program.lookups.len() > MAX_LOOKUPS {
+        return Ok(disabled_model(
+            "cap exceeded: lookups".into(),
+            stats,
+            vec![],
+        ));
+    }
+    // Validate rules (context cap) for IR-constructed programs.
+    for slot in program.lookups.iter().flatten() {
+        if let LookupBody::Contextual(subs) = &slot.body {
+            for sub in subs {
+                for rule in sub {
+                    if rule.context_len() > MAX_CONTEXT {
+                        return Ok(disabled_model(
+                            "cap exceeded: context".into(),
+                            stats,
+                            vec![],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Reachable closure from the feature seeds (iterative).
+    let seeds: Vec<u16> = if program.feature_lookups.is_empty() {
+        program
+            .lookups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|_| i as u16))
+            .collect()
+    } else {
+        program.feature_lookups.clone()
+    };
+    let mut closure: BTreeSet<u16> = BTreeSet::new();
+    let mut stack: Vec<u16> = seeds.clone();
+    while let Some(i) = stack.pop() {
+        if !closure.insert(i) {
+            continue;
+        }
+        if closure.len() > MAX_CLOSURE {
+            return Ok(disabled_model(
+                "cap exceeded: closure".into(),
+                stats,
+                vec![],
+            ));
+        }
+        if fuel.spend(1).is_err() {
+            return Ok(disabled_model(
+                "compile fuel exhausted".into(),
+                stats,
+                vec![],
+            ));
+        }
+        if let Some(Some(l)) = program.lookups.get(usize::from(i)) {
+            if let LookupBody::Contextual(subs) = &l.body {
+                for sub in subs {
+                    for rule in sub {
+                        for a in &rule.actions {
+                            stack.push(a.lookup);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats.closure_size = closure.len();
+
+    // Per-lookup routing (§3h/§3j).
+    let n_slots = program.lookups.len();
+    let mut compiled = vec![false; n_slots];
+    let mut routes: Vec<OracleRoute> = Vec::new();
+    let body_of = |i: u16| -> Option<&LookupBody> {
+        program
+            .lookups
+            .get(usize::from(i))
+            .and_then(|s| s.as_ref())
+            .map(|l| &l.body)
+    };
+    for &i in &closure {
+        let Some(l) = program.lookups.get(usize::from(i)).and_then(|s| s.as_ref()) else {
+            continue;
+        };
+        match &l.body {
+            LookupBody::NonPerCell { .. } => {
+                routes.push(OracleRoute {
+                    lookup: i,
+                    reason: "non-per-cell lookup (multiple/alternate/ligature/reverse)",
+                });
+                continue;
+            }
+            LookupBody::EmptyExtension => continue, // no-op skip
+            _ => {}
+        }
+        if l.flags & 0x01 != 0 {
+            routes.push(OracleRoute {
+                lookup: i,
+                reason: "right-to-left lookup flag",
+            });
+            continue;
+        }
+        if l.flags & 0x06 != 0 {
+            routes.push(OracleRoute {
+                lookup: i,
+                reason: "IGNORE_BASE_GLYPHS/IGNORE_LIGATURES skip flag",
+            });
+            continue;
+        }
+        // Nested contextual record targets are not applied by the
+        // per-cell evaluator; route the referencing lookup.
+        let mut nested = false;
+        if let LookupBody::Contextual(subs) = &l.body {
+            for sub in subs {
+                for rule in sub {
+                    for a in &rule.actions {
+                        if matches!(body_of(a.lookup), Some(LookupBody::Contextual(_))) {
+                            nested = true;
+                        }
+                    }
+                }
+            }
+        }
+        if nested {
+            routes.push(OracleRoute {
+                lookup: i,
+                reason: "nested contextual lookup record",
+            });
+            continue;
+        }
+        compiled[usize::from(i)] = true;
+    }
+
+    // CALL graph cycles -> Oracle (§3g). Nodes are closure positions.
+    let nodes: Vec<u16> = closure.iter().copied().collect();
+    let pos_of: BTreeMap<u16, u16> = nodes
+        .iter()
+        .enumerate()
+        .map(|(p, &i)| (i, p as u16))
+        .collect();
+    let mut edges: Vec<Vec<u16>> = vec![Vec::new(); nodes.len()];
+    for (p, &i) in nodes.iter().enumerate() {
+        if let Some(l) = program.lookups.get(usize::from(i)).and_then(|s| s.as_ref()) {
+            if let LookupBody::Contextual(subs) = &l.body {
+                for sub in subs {
+                    for rule in sub {
+                        for a in &rule.actions {
+                            if let Some(&tp) = pos_of.get(&a.lookup) {
+                                edges[p].push(tp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cyclic = match crate::dag::cyclic_nodes(nodes.len(), &edges, fuel) {
+        Ok(c) => c,
+        Err(CompileError::FuelExhausted) => {
+            return Ok(disabled_model(
+                "compile fuel exhausted".into(),
+                stats,
+                routes,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    for (p, &i) in nodes.iter().enumerate() {
+        if cyclic[p] && compiled.get(usize::from(i)).copied().unwrap_or(false) {
+            compiled[usize::from(i)] = false;
+            routes.push(OracleRoute {
+                lookup: i,
+                reason: "recursive lookup call cycle",
+            });
+        }
+    }
+
+    stats.compiled_lookups = compiled.iter().filter(|&&c| c).count();
+    stats.oracle_lookups = routes.len();
+
+    // Stages: compiled feature lookups, ascending (stage order).
+    let mut stages: Vec<u16> = seeds
+        .iter()
+        .copied()
+        .filter(|&i| compiled.get(usize::from(i)).copied().unwrap_or(false))
+        .collect();
+    stages.sort_unstable();
+    stages.dedup();
+
+    // Radii + rule count over compiled contextual lookups.
+    let (mut left_r, mut right_r, mut rules_compiled) = (0usize, 0usize, 0usize);
+    for &i in &closure {
+        if !compiled.get(usize::from(i)).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(LookupBody::Contextual(subs)) = body_of(i) {
+            for sub in subs {
+                for rule in sub {
+                    rules_compiled += 1;
+                    left_r = left_r.max(rule.backtrack.len());
+                    right_r = right_r.max(rule.right_reach());
+                }
+            }
+        }
+    }
+    stats.rules_compiled = rules_compiled;
+    stats.backtrack_radius = left_r;
+    stats.right_radius = right_r;
+
+    // Glyph quotient.
+    let quotient: Quotient = match crate::classes::quotient(
+        &program,
+        &compiled,
+        caps.max_relevant,
+        caps.max_classes,
+        fuel,
+    ) {
+        Ok(q) => q,
+        Err(CompileError::ClassesExceeded) => {
+            return Ok(disabled_model(
+                "cap exceeded: classes".into(),
+                stats,
+                routes,
+            ));
+        }
+        Err(CompileError::CapExceeded(w)) => {
+            return Ok(disabled_model(format!("cap exceeded: {w}"), stats, routes));
+        }
+        Err(CompileError::FuelExhausted) => {
+            return Ok(disabled_model(
+                "compile fuel exhausted".into(),
+                stats,
+                routes,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    stats.n_classes = usize::from(quotient.n_classes);
+
+    // Routing pre-checks for the pattern-state builder (Phase 1b):
+    // deferred writes (sequence_index>0), anchors unreachable from raw
+    // cmap input, and record outputs that are not constant over the
+    // anchor set (per stage projection) route their lookup to Oracle.
+    {
+        let stage_singles: Vec<&LookupBody> = stages
+            .iter()
+            .filter_map(|&li| {
+                program
+                    .lookups
+                    .get(usize::from(li))
+                    .and_then(|s| s.as_ref())
+            })
+            .filter_map(|l| {
+                if matches!(l.body, LookupBody::Single(_)) {
+                    Some(&l.body)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut stage_map: BTreeMap<Vec<u16>, u16> = BTreeMap::new();
+        let mut next_stage = 0u16;
+        let mut stage_of_class_f: Vec<u16> = Vec::with_capacity(usize::from(quotient.n_classes));
+        for c in 0..quotient.n_classes {
+            let g = quotient.reps[usize::from(c)];
+            let sig: Vec<u16> = stage_singles
+                .iter()
+                .map(|b| crate::ir::apply_single(b, g).unwrap_or(IDENTITY_GID))
+                .collect();
+            let id = *stage_map.entry(sig).or_insert_with(|| {
+                let id = next_stage;
+                next_stage += 1;
+                id
+            });
+            stage_of_class_f.push(id);
+        }
+        let n_stage_f = next_stage as usize;
+        let raw_class_list: Vec<u16> = if program.raw_glyphs.is_empty() {
+            (0..quotient.n_classes).collect()
+        } else {
+            let set: BTreeSet<u16> = program
+                .raw_glyphs
+                .iter()
+                .filter_map(|&g| quotient.class_of.get(usize::from(g)).copied())
+                .collect();
+            set.into_iter().collect()
+        };
+        let closure_snapshot: Vec<u16> = closure.iter().copied().collect();
+        for i in closure_snapshot {
+            if !compiled.get(usize::from(i)).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(l) = program.lookups.get(usize::from(i)).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let LookupBody::Contextual(subs) = &l.body else {
+                continue;
+            };
+            let mut bad: Option<&'static str> = None;
+            'rules: for sub in subs {
+                for rule in sub {
+                    if fuel.spend(1).is_err() {
+                        return Ok(disabled_model(
+                            "compile fuel exhausted".into(),
+                            stats,
+                            routes,
+                        ));
+                    }
+                    if rule.actions.iter().any(|a| a.sequence_index > 0) {
+                        bad = Some("deferred write (sequence_index > 0)");
+                        break 'rules;
+                    }
+                    if !program.raw_glyphs.is_empty()
+                        && !program
+                            .raw_glyphs
+                            .iter()
+                            .any(|&g| rule.anchor.matches(&program.class_defs, g))
+                    {
+                        bad = Some("anchor unreachable from raw input");
+                        break 'rules;
+                    }
+                    for a in &rule.actions {
+                        let Some(Some(target)) = program.lookups.get(usize::from(a.lookup)) else {
+                            continue;
+                        };
+                        if !matches!(target.body, LookupBody::Single(_)) {
+                            continue;
+                        }
+                        for sp in 0..n_stage_f {
+                            let mut seen: Option<Option<Gid>> = None;
+                            for &c in &raw_class_list {
+                                if stage_of_class_f[usize::from(c)] as usize != sp {
+                                    continue;
+                                }
+                                let g = quotient.reps[usize::from(c)];
+                                if !rule.anchor.matches(&program.class_defs, g) {
+                                    continue;
+                                }
+                                let eff = crate::ir::apply_single(&target.body, g);
+                                match seen {
+                                    None => seen = Some(eff),
+                                    Some(prev) => {
+                                        if prev != eff {
+                                            bad = Some("non-constant record output");
+                                            break 'rules;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = bad {
+                compiled[usize::from(i)] = false;
+                routes.push(OracleRoute { lookup: i, reason });
+                stages.retain(|&s| s != i);
+            }
+        }
+        stats.compiled_lookups = compiled.iter().filter(|&&c| c).count();
+        stats.oracle_lookups = routes.len();
+    }
+
+    // Data-flow self-feed count (diagnostic; the window carries state).
+    stats.dataflow_self_feed_lookups = count_self_feed(&program, &compiled, &closure, fuel);
+
+    if stats.compiled_lookups == 0 {
+        if routes.is_empty() {
+            // Valid program, nothing to do: identity machine.
+            let machine = Machine::identity(quotient.n_classes.max(1), quotient.class_of)?;
+            stats.n_states = 1;
+            return Ok(CompiledModel {
+                tier: Tier::Transducer,
+                machine: Some(machine),
+                stats,
+                oracle_routes: routes,
+            });
+        }
+        return Ok(CompiledModel {
+            tier: Tier::Oracle,
+            machine: None,
+            stats,
+            oracle_routes: routes,
+        });
+    }
+
+    // Pattern-state construction (Phase 1c): single full-reach
+    // attempt. Guard-preserving cap policy (3b): never route out a
+    // veto (`ignore sub` guard) to fit a budget. Lookups are routed
+    // whole only (pre-checks above). If the full closure exceeds the
+    // state cap the tier is Oracle (ENDGOAL 3k bail-out), never a
+    // partially-gutted machine.
+    let n_classes = quotient.n_classes;
+    let alphabet = usize::from(n_classes) + 1;
+    let base_stages = stages.clone();
+    let mut last_routes = routes.clone();
+    for reach_cap in [right_r].iter().copied() {
+        let mut att_stages = base_stages.clone();
+        let mut att_routes = routes.clone();
+        if reach_cap < right_r {
+            att_stages.retain(|&li| {
+                let keep = match program
+                    .lookups
+                    .get(usize::from(li))
+                    .and_then(|s| s.as_ref())
+                {
+                    Some(l) => match &l.body {
+                        LookupBody::Contextual(subs) => {
+                            subs.iter().flatten().all(|r| r.right_reach() <= reach_cap)
+                        }
+                        _ => true,
+                    },
+                    None => true,
+                };
+                if !keep {
+                    att_routes.push(OracleRoute {
+                        lookup: li,
+                        reason: "right reach exceeds retry cap (state budget)",
+                    });
+                }
+                keep
+            });
+        }
+        last_routes = att_routes.clone();
+        let built = build_pattern_machine(
+            &program,
+            &compiled,
+            &att_stages,
+            &quotient,
+            right_r,
+            caps,
+            fuel,
+        );
+        let (next_flat, out_flat, n_syms, sym_of_class) = match built {
+            Ok(b) => {
+                stats.ac_nodes = b.ac_nodes;
+                stats.pattern_len_total = b.pattern_len_total;
+                stats.unminimized_states = b.unminimized;
+                stats.left_summaries = b.left_summaries;
+                stats.right_radius = b.right_r;
+                (b.next, b.out, b.n_syms, b.sym_of_class)
+            }
+            Err(CompileError::StatesExceeded) => continue,
+            Err(CompileError::FuelExhausted) => {
+                return Ok(disabled_model(
+                    "compile fuel exhausted".into(),
+                    stats,
+                    att_routes,
+                ));
+            }
+            Err(CompileError::CapExceeded(what)) => {
+                return Ok(disabled_model(
+                    format!("cap exceeded: {what}"),
+                    stats,
+                    att_routes,
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        // Moore fuel estimate: ~alphabet ops per state per round.
+        // Skip doomed Moore runs so retries at lower reach caps still
+        // have budget left.
+        let moore_est = (stats.unminimized_states as u64)
+            .saturating_mul((usize::from(n_syms) + 1) as u64)
+            .saturating_mul(8);
+        if moore_est > fuel.remaining {
+            continue;
+        }
+        let (min_next, min_out, _map) = match crate::moore::minimize(
+            &next_flat,
+            &out_flat,
+            usize::from(n_syms) + 1,
+            caps.max_states,
+            fuel,
+        ) {
+            Ok(v) => v,
+            Err(CompileError::StatesExceeded) => continue,
+            Err(CompileError::FuelExhausted) => continue,
+            Err(e) => return Err(e),
+        };
+        // Expand the minimized symbol machine to the quotient-class
+        // alphabet (classes sharing a raw signature share transitions).
+        let s_alphabet = usize::from(n_syms) + 1;
+        let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
+        let mut exp_next = vec![0u16; m_states * alphabet];
+        let mut exp_out = vec![0u16; m_states * alphabet];
+        for st in 0..m_states {
+            for c in 0..usize::from(n_classes) {
+                let src = usize::from(sym_of_class[c]);
+                exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
+                exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
+            }
+            exp_next[st * alphabet + usize::from(n_classes)] =
+                min_next[st * s_alphabet + usize::from(n_syms)];
+            exp_out[st * alphabet + usize::from(n_classes)] =
+                min_out[st * s_alphabet + usize::from(n_syms)];
+        }
+        let machine = Machine::new(exp_next, exp_out, n_classes, quotient.class_of)?;
+        stats.n_states = usize::from(machine.n_states());
+        stats.compiled_lookups = att_stages.len();
+        stats.oracle_lookups = att_routes.len();
+        return Ok(CompiledModel {
+            tier: Tier::Transducer,
+            machine: Some(machine),
+            stats,
+            oracle_routes: att_routes,
+        });
+    }
+    let mut m = CompiledModel {
+        tier: Tier::Oracle,
+        machine: None,
+        stats,
+        oracle_routes: last_routes,
+    };
+    m.stats.disabled_reason = Some("state cap exceeded at all reach caps".into());
+    Ok(m)
+}
+
+/// Count compiled contextual lookups whose produced glyphs intersect
+/// their own read sets (backtrack/input/lookahead predicates).
+fn count_self_feed(
+    program: &Program,
+    compiled: &[bool],
+    closure: &BTreeSet<u16>,
+    fuel: &mut Fuel,
+) -> usize {
+    let Ok(relevant) = crate::classes::relevant_glyphs(program, compiled, 16384, fuel) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for &i in closure {
+        if !compiled.get(usize::from(i)).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(l) = program.lookups.get(usize::from(i)).and_then(|s| s.as_ref()) else {
+            continue;
+        };
+        let LookupBody::Contextual(subs) = &l.body else {
+            continue;
+        };
+        // Reads: glyphs matching any non-anchor predicate of this lookup.
+        let mut reads: BTreeSet<Gid> = BTreeSet::new();
+        for sub in subs {
+            for rule in sub {
+                for p in rule
+                    .backtrack
+                    .iter()
+                    .chain(rule.input_extra.iter())
+                    .chain(rule.lookahead.iter())
+                {
+                    for &g in &relevant {
+                        if p.matches(&program.class_defs, g) {
+                            reads.insert(g);
+                        }
+                    }
+                }
+            }
+        }
+        if reads.is_empty() {
+            continue;
+        }
+        // Produced: outputs of record-target singles (inputs from this
+        // lookup's anchor glyphs).
+        let mut produced: BTreeSet<Gid> = BTreeSet::new();
+        for sub in subs {
+            for rule in sub {
+                for a in &rule.actions {
+                    let Some(t) = program
+                        .lookups
+                        .get(usize::from(a.lookup))
+                        .and_then(|s| s.as_ref())
+                    else {
+                        continue;
+                    };
+                    if let LookupBody::Single(maps) = &t.body {
+                        for m in maps {
+                            for &(_, o) in m {
+                                produced.insert(o);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !produced.is_disjoint(&reads) {
+            count += 1;
+        }
+    }
+    count
+}
+
+// Predicates are matched in `rule_matches` above; this re-export keeps
+// the type visible for downstream modules without re-importing ir::Pred
+// names at call sites.
+#[allow(dead_code)]
+fn _pred_marker(_: &Pred) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Coverage, Lookup, LookupBody, Rule};
+    use crate::{COMPILE_FUEL, Tier};
+
+    fn cov(g: Gid) -> Pred {
+        Pred::Cov(Coverage::singleton(g))
+    }
+
+    fn feed(m: &Machine, glyphs: &[Gid]) -> Vec<u16> {
+        let mut state = m.initial_state();
+        let mut out = Vec::new();
+        for &g in glyphs {
+            let (o, ns) = m.step(state, m.class_of(g));
+            out.push(o);
+            state = ns;
+        }
+        out
+    }
+
+    fn flush(m: &Machine, state: &mut u16) -> Vec<u16> {
+        let mut out = Vec::new();
+        for _ in 0..8 {
+            let (o, ns) = m.step(*state, m.pad_class());
+            out.push(o);
+            *state = ns;
+        }
+        out
+    }
+
+    /// Guard fixture proving NEAREST-FIRST backtrack storage:
+    /// guard = ignore when [11,12] (nearer=11) precedes anchor 10.
+    #[test]
+    fn guard_proves_backtrack_ordering() {
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![
+                    Rule {
+                        anchor: cov(10),
+                        input_extra: vec![],
+                        backtrack: vec![cov(11), cov(12)],
+                        lookahead: vec![],
+                        actions: vec![], // guard: block
+                    },
+                    Rule {
+                        anchor: cov(10),
+                        input_extra: vec![],
+                        backtrack: vec![],
+                        lookahead: vec![],
+                        actions: vec![crate::ir::Action {
+                            sequence_index: 0,
+                            lookup: 0,
+                        }],
+                    },
+                ]]),
+            }),
+        ];
+        p.feature_lookups = vec![1];
+        let model = compile_program(p.clone()).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        let m = model.machine.unwrap();
+
+        // 12,11,10: nearer cell (11) then 12 -> guard blocks -> identity.
+        let out = feed(&m, &[12, 11, 10]);
+        assert_eq!(*out.last().unwrap(), IDENTITY_GID);
+
+        // 11,12,10 (reversed history): guard must NOT block -> 100.
+        let out = feed(&m, &[11, 12, 10]);
+        assert_eq!(*out.last().unwrap(), 100);
+        let _ = COMPILE_FUEL;
+    }
+
+    /// Self-feeding data-flow: outputs feed later backtrack matches,
+    /// producing an unbounded run mapping.
+    #[test]
+    fn self_feeding_dataflow_run() {
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![Rule {
+                    anchor: cov(10),
+                    input_extra: vec![],
+                    backtrack: vec![],
+                    lookahead: vec![cov(10)],
+                    actions: vec![crate::ir::Action {
+                        sequence_index: 0,
+                        lookup: 0,
+                    }],
+                }]]),
+            }),
+            Some(Lookup {
+                index: 2,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![Rule {
+                    anchor: cov(10),
+                    input_extra: vec![],
+                    backtrack: vec![cov(100)],
+                    lookahead: vec![],
+                    actions: vec![crate::ir::Action {
+                        sequence_index: 0,
+                        lookup: 0,
+                    }],
+                }]]),
+            }),
+        ];
+        p.feature_lookups = vec![1, 2];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.stats.dataflow_self_feed_lookups >= 1);
+        let m = model.machine.unwrap();
+        let mut state = m.initial_state();
+        let mut out = Vec::new();
+        for &g in &[10u16, 10, 10] {
+            let (o, ns) = m.step(state, m.class_of(g));
+            out.push(o);
+            state = ns;
+        }
+        out.extend(flush(&m, &mut state));
+        // out[0] is the virtual pre-stream pad cell (delayed by R=1);
+        // real cells follow. First two map via the lookahead rule; the
+        // last maps ONLY because its predecessor's output (100) feeds
+        // the backtrack through the effective-stream summary (A1
+        // self-feed cycle). This is the Phase 1c acceptance behavior.
+        assert_eq!(out[1], 100);
+        assert_eq!(out[2], 100);
+        assert_eq!(out[3], 100);
+    }
+
+    /// Regression: flushing a row shorter than R must not lose
+    /// long-reach completions (padded patterns complete at virtual
+    /// time anchor+R, which may be several pads into the flush).
+    #[test]
+    fn short_row_flush_preserves_reach_rule() {
+        // R=2 via a rule with lookahead length 2 on anchor 10, plus a
+        // reach-1 rule. Feed [10, 10]: cell0's reach-1 pattern
+        // completes at pad 1 (virtual time 2 = anchor0 + R).
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![
+                    Rule {
+                        anchor: cov(10),
+                        input_extra: vec![],
+                        backtrack: vec![],
+                        lookahead: vec![cov(10), cov(10)],
+                        actions: vec![crate::ir::Action {
+                            sequence_index: 0,
+                            lookup: 0,
+                        }],
+                    },
+                    Rule {
+                        anchor: cov(10),
+                        input_extra: vec![],
+                        backtrack: vec![],
+                        lookahead: vec![cov(10)],
+                        actions: vec![crate::ir::Action {
+                            sequence_index: 0,
+                            lookup: 0,
+                        }],
+                    },
+                ]]),
+            }),
+        ];
+        p.feature_lookups = vec![1];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert_eq!(model.stats.right_radius, 2);
+        let m = model.machine.unwrap();
+        // Two glyphs then flush: cell0 sees lookahead [10, PAD]:
+        // reach-2 rule fails (PAD != 10), reach-1 rule fires -> 100.
+        // (Was identity before the pad-entry fix when R > row length.)
+        let mut state = m.initial_state();
+        let mut outs = Vec::new();
+        for &g in &[10u16, 10] {
+            let (o, ns) = m.step(state, m.class_of(g));
+            outs.push(o);
+            state = ns;
+        }
+        for _ in 0..3 {
+            let (o, ns) = m.step(state, m.pad_class());
+            outs.push(o);
+            state = ns;
+        }
+        // outs[2] is cell0 (delay R=2), outs[3] is cell1.
+        assert_eq!(outs[2], 100, "cell0 reach-1 rule must fire at flush");
+        assert_eq!(outs[3], IDENTITY_GID, "cell1 has no following 10");
+    }
+
+    #[test]
+    fn call_cycle_routes_to_oracle() {
+        let mk = |idx: u16, tgt: u16| Lookup {
+            index: idx,
+            raw_type: 6,
+            flags: 0,
+            body: LookupBody::Contextual(vec![vec![Rule {
+                anchor: cov(10),
+                input_extra: vec![],
+                backtrack: vec![],
+                lookahead: vec![],
+                actions: vec![crate::ir::Action {
+                    sequence_index: 0,
+                    lookup: tgt,
+                }],
+            }]]),
+        };
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(mk(0, 1)), Some(mk(1, 0))];
+        p.feature_lookups = vec![0];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.tier, Tier::Oracle);
+        assert!(model.machine.is_none());
+        assert_eq!(model.oracle_routes.len(), 2);
+    }
+
+    #[test]
+    fn non_per_cell_routes_but_rest_compiles() {
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 2,
+                flags: 0,
+                body: LookupBody::NonPerCell { raw_type: 2 },
+            }),
+        ];
+        p.feature_lookups = vec![0, 1];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert_eq!(model.oracle_routes.len(), 1);
+        assert_eq!(model.oracle_routes[0].lookup, 1);
+        let m = model.machine.unwrap();
+        assert_eq!(feed(&m, &[10]).last().copied(), Some(100));
+    }
+
+    #[test]
+    fn cap_overflows_degrade() {
+        // Too many lookups (checked before allocation decisions).
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100)]]),
+            });
+            4097
+        ];
+        p.feature_lookups = vec![0];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.tier, Tier::Disabled);
+
+        // Context cap.
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 6,
+            flags: 0,
+            body: LookupBody::Contextual(vec![vec![Rule {
+                anchor: cov(10),
+                input_extra: vec![],
+                backtrack: vec![cov(10); 20],
+                lookahead: vec![],
+                actions: vec![],
+            }]]),
+        })];
+        p.feature_lookups = vec![0];
+        assert_eq!(compile_program(p).unwrap().tier, Tier::Disabled);
+
+        // Fuel exhaustion at phase start.
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 1,
+            flags: 0,
+            body: LookupBody::Single(vec![vec![(10, 100)]]),
+        })];
+        p.feature_lookups = vec![0];
+        assert_eq!(
+            compile_program_with(p, 0, crate::MAX_STATES, crate::MAX_CLASSES)
+                .unwrap()
+                .tier,
+            Tier::Disabled
+        );
+    }
+
+    /// Phase 1b acceptance gate: every corpus font present on this
+    /// machine must compile to Tier::Transducer under MAX_STATES.
+    /// Fonts not installed are skipped (CI without the corpus).
+    // Miri runs the safe core without filesystem access; the corpus
+    // test reads real font files, so it is excluded there.
+    fn corpus_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("RLIGFONT_CORPUS")
+            .map(Into::into)
+            .filter(|p: &std::path::PathBuf| p.is_dir())
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn corpus_fonts_compile_under_cap() {
+        let Some(corpus) = corpus_dir() else {
+            eprintln!("skipping: set RLIGFONT_CORPUS");
+            return;
+        };
+        let font_names = [
+            "FiraCodeNerdFontMono-Regular.ttf",
+            "CascadiaCodeNF-Regular.otf",
+            "FiraCode-Regular.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "MonaspaceNeon-Regular.otf",
+            "Iosevka-Regular.ttf",
+        ];
+        // The corpus root and its immediate subdirectories are candidate
+        // roots: a corpus may group fonts per family (upstream/…,
+        // FiraCode/…), so each filename is joined against every root.
+        let mut roots = vec![corpus.clone()];
+        if let Ok(entries) = std::fs::read_dir(&corpus) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        let mut checked = 0usize;
+        for name in font_names {
+            let mut path = None;
+            for root in &roots {
+                let candidate = root.join(name);
+                if candidate.is_file() {
+                    path = Some(candidate);
+                    break;
+                }
+            }
+            let Some(path) = path else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            checked += 1;
+            let model = compile_font(&bytes).unwrap();
+            // Phase 1c: tier is no longer gated on Transducer alone
+            // (the harfrust differential is the gate); every corpus
+            // font must compile under cap, and any machine present
+            // must respect MAX_STATES.
+            assert!(
+                matches!(model.tier, Tier::Transducer | Tier::Oracle),
+                "{path:?}: tier must be Transducer or Oracle (got {:?}, reason {:?})",
+                model.tier,
+                model.stats.disabled_reason
+            );
+            if model.machine.is_some() {
+                assert!(
+                    model.stats.n_states > 0 && model.stats.n_states < crate::MAX_STATES,
+                    "{path:?}: states {} must be in 1..MAX_STATES",
+                    model.stats.n_states
+                );
+            }
+        }
+        assert!(
+            checked >= 2,
+            "RLIGFONT_CORPUS must contain at least 2 of the corpus fonts"
+        );
+    }
+
+    /// Phase 1c gate: per-cell glyph equality vs harfrust (dev-dep)
+    /// on corpus fonts, guard strings, and long runs. Features are
+    /// matched like-for-like on the per-cell path: calt on, liga/clig/
+    /// rlig/kern/locl off in harfrust (those lookups are routed Oracle
+    /// in the machine and merge cells by design). Skipped when
+    /// RLIGFONT_CORPUS is unset or not a directory.
+    #[cfg(not(miri))]
+    #[test]
+    fn harfrust_differential_zero_divergence() {
+        use harfrust::{ClusterLevel, Direction, Feature, ShapeOptions};
+        use read_fonts::{FontRef, TableProvider};
+
+        let Some(corpus) = corpus_dir() else {
+            eprintln!("skipping: set RLIGFONT_CORPUS");
+            return;
+        };
+        let font_names = [
+            "FiraCodeNerdFontMono-Regular.ttf",
+            "CascadiaCodeNF-Regular.otf",
+            "FiraCode-Regular.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "MonaspaceNeon-Regular.otf",
+            "Iosevka-Regular.ttf",
+        ];
+        let mut roots = vec![corpus.clone()];
+        if let Ok(entries) = std::fs::read_dir(&corpus) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        let strings = [
+            "<----->",
+            "----->",
+            "=====>",
+            "<-->",
+            "->>",
+            "PATH=/",
+            "PATH=/tmp",
+            "[-->",
+            "[==>",
+            "(?<===",
+            "!!!!",
+            ">>>>",
+            "->",
+            "-->",
+            "===",
+            "=>",
+            "a->b",
+            "x====y",
+            "----",
+            "====",
+            "lint",
+            "mwm",
+            "!-",
+            "&&",
+            "||",
+            "<=>",
+            "==>",
+            "<-",
+            "<=",
+        ];
+        let mut divergences = 0usize;
+        let mut checked_fonts = 0usize;
+        for name in font_names {
+            let mut path = None;
+            for root in &roots {
+                let candidate = root.join(name);
+                if candidate.is_file() {
+                    path = Some(candidate);
+                    break;
+                }
+            }
+            let Some(path) = path else { continue };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            checked_fonts += 1;
+            let model = compile_font(&bytes).unwrap();
+            let Some(machine) = model.machine.as_ref() else {
+                divergences += 1;
+                eprintln!("DIVERGE {path:?}: tier {:?}", model.tier);
+                continue;
+            };
+            let delay = model.stats.right_radius;
+            let font_ref = FontRef::new(&bytes).unwrap();
+            let cmap = font_ref.cmap().unwrap();
+            let sub = cmap.best_subtable().unwrap().2;
+            let hfont = harfrust::Font::new(bytes.clone(), 0).expect("harfrust font");
+            let shaper = harfrust::ShaperFont::new(&hfont);
+            let feats: Vec<Feature> = [
+                (b"calt", 1u32),
+                (b"liga", 0),
+                (b"clig", 0),
+                (b"rlig", 0),
+                (b"kern", 0),
+                (b"locl", 0),
+            ]
+            .iter()
+            .map(|&(t, v)| Feature::new(read_fonts::types::Tag::new(t), v, ..))
+            .collect();
+            for text in strings {
+                let raw_gids: Vec<u16> = text
+                    .chars()
+                    .map(|ch| {
+                        sub.map_codepoint(u32::from(ch))
+                            .and_then(|g| u16::try_from(g.to_u32()).ok())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let mut state = machine.initial_state();
+                let mut outs: Vec<u16> = Vec::new();
+                for &g in &raw_gids {
+                    let (o, ns) = machine.step(state, machine.class_of(g));
+                    outs.push(o);
+                    state = ns;
+                }
+                for _ in 0..delay {
+                    let (o, ns) = machine.step(state, machine.pad_class());
+                    outs.push(o);
+                    state = ns;
+                }
+                // outs[delay + i] is cell i's output (IDENTITY = raw gid).
+                let machine_out: Vec<u16> = (0..raw_gids.len())
+                    .map(|i| {
+                        let o = outs[delay + i];
+                        if o == IDENTITY_GID { raw_gids[i] } else { o }
+                    })
+                    .collect();
+                let mut buf = harfrust::Buffer::new();
+                buf.push_str(text);
+                buf.guess_segment_properties();
+                buf.set_direction(Direction::LeftToRight);
+                buf.set_cluster_level(ClusterLevel::MonotoneCharacters);
+                if harfrust::shape(&shaper, &mut buf, ShapeOptions::default().features(&feats))
+                    .is_err()
+                {
+                    divergences += 1;
+                    eprintln!("DIVERGE {path:?} {text:?}: harfrust shape error");
+                    continue;
+                }
+                let infos = buf.glyph_infos();
+                let expected: Vec<u32> = infos.iter().map(|i| i.glyph_id).collect();
+                if expected.len() != raw_gids.len()
+                    || expected
+                        .iter()
+                        .zip(&machine_out)
+                        .any(|(&e, &m)| e != u32::from(m))
+                {
+                    divergences += 1;
+                    eprintln!(
+                        "DIVERGE {path:?} {text:?}: machine={machine_out:?} harfrust={expected:?} clusters={:?}",
+                        infos.iter().map(|i| i.cluster).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_fonts >= 1,
+            "RLIGFONT_CORPUS contained none of the corpus fonts"
+        );
+        assert_eq!(
+            divergences, 0,
+            "{divergences} harfrust divergences (see stderr)"
+        );
+    }
+
+    #[test]
+    fn state_cap_bails_to_oracle() {
+        // Cap of 1 state on the guard program (needs >1): Oracle tier.
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![Rule {
+                    anchor: cov(10),
+                    input_extra: vec![],
+                    backtrack: vec![cov(11)],
+                    lookahead: vec![],
+                    actions: vec![crate::ir::Action {
+                        sequence_index: 0,
+                        lookup: 0,
+                    }],
+                }]]),
+            }),
+        ];
+        p.feature_lookups = vec![1];
+        let model = compile_program_with(p, COMPILE_FUEL, 1, crate::MAX_CLASSES).unwrap();
+        assert_eq!(model.tier, Tier::Oracle);
+    }
+}

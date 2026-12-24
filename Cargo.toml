@@ -1,0 +1,20 @@
+[package]
+name = "rligfont"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Compile a font's OpenType GSUB into a minimized Mealy transducer for terminal ligature resolution"
+license = "Apache-2.0"
+
+[dependencies]
+# Pinned exactly: the API surface is verified against this version only.
+# Use the `read_fonts::types` re-export; never depend on font-types directly.
+read-fonts = "=0.47.0"
+
+[dev-dependencies]
+# Differential oracle (Phase 1c): exact pin, dev-only, never on hot path.
+harfrust = "=0.16.2"
+
+[[example]]
+name = "probe"
+path = "examples/probe.rs"
