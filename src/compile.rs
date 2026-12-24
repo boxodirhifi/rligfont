@@ -63,6 +63,8 @@ pub struct ModelStats {
     pub raw_subsets: usize,
     /// Distinct pending-queue configurations seen in BFS states.
     pub queue_configs: usize,
+    /// Step-3 diagnostic: distinct dec-sig-only windows.
+    pub queue_sig_configs: usize,
     pub disabled_reason: Option<String>,
 }
 
@@ -203,11 +205,13 @@ struct Built {
 type RawTrans = (u16, Vec<(u16, u16)>);
 
 /// Pending anchor queue entry: decided signature of its raw glyph
-/// (MAX for pad sentinels) and harvested rule completions.
+/// (MAX for pad sentinels) and the interned id of its candidate-rule
+/// bitset (accumulated completions, canonicalized so order/duplicates
+/// cannot inflate the state count).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     dec_sig: u16,
-    completed: Vec<u16>,
+    cand: u16,
 }
 
 /// BFS machine state: (raw AC subset, backtrack summary, pending queue).
@@ -221,6 +225,9 @@ struct PartialStats {
     hist_count: usize,
     queue_configs: usize,
     states_seen: usize,
+    /// Step-3 diagnostic: distinct dec-sig-only windows (drop the
+    /// accumulated completed sets) seen across BFS states.
+    queue_sig_configs: usize,
 }
 
 fn fill_partial(
@@ -233,10 +240,13 @@ fn fill_partial(
     partial.hist_count = builder_hist;
     partial.states_seen = states.len();
     let mut queues: BTreeSet<&Vec<Entry>> = BTreeSet::new();
+    let mut sigs: BTreeSet<Vec<u16>> = BTreeSet::new();
     for st in states {
         queues.insert(&st.2);
+        sigs.insert(st.2.iter().map(|e| e.dec_sig).collect());
     }
     partial.queue_configs = queues.len();
+    partial.queue_sig_configs = sigs.len();
 }
 
 struct PatBuilder<'a> {
@@ -246,6 +256,11 @@ struct PatBuilder<'a> {
     /// Per rule: right reach (input_extra + lookahead), i.e. the
     /// natural depth minus one at which its raw pattern terminates.
     rule_reach: Vec<u16>,
+    /// Interned candidate-rule bitsets (accumulated completions).
+    cand_sets: Vec<Vec<u64>>,
+    cand_ids: BTreeMap<Vec<u64>, u16>,
+    /// Cache: (bitset id, rule) -> bitset id with the rule set.
+    cand_cache: BTreeMap<(u16, u16), u16>,
     /// Per input symbol: decided-signature id of its representative glyph.
     sym_decided: Vec<u16>,
     right_r: usize,
@@ -372,6 +387,48 @@ impl<'a> PatBuilder<'a> {
         self.raw_sets.push(set.clone());
         self.raw_ids.insert(set, id);
         id
+    }
+
+    /// Intern a candidate-rule bitset; id 0 is the empty set.
+    fn intern_cand(&mut self, set: Vec<u64>) -> u16 {
+        if let Some(&id) = self.cand_ids.get(&set) {
+            return id;
+        }
+        let id = self.cand_sets.len() as u16;
+        self.cand_sets.push(set.clone());
+        self.cand_ids.insert(set, id);
+        id
+    }
+
+    /// Return the interned bitset with `rid` set (cached).
+    fn cand_with(&mut self, id: u16, rid: u16) -> u16 {
+        if let Some(&v) = self.cand_cache.get(&(id, rid)) {
+            return v;
+        }
+        let mut set = self.cand_sets[usize::from(id)].clone();
+        let w = usize::from(rid) / 64;
+        if let Some(word) = set.get_mut(w) {
+            *word |= 1u64 << (usize::from(rid) % 64);
+            let v = self.intern_cand(set);
+            self.cand_cache.insert((id, rid), v);
+            v
+        } else {
+            id
+        }
+    }
+
+    /// Ascending rule ids set in an interned candidate bitset.
+    fn cand_rules(&self, id: u16) -> Vec<u16> {
+        let mut out = Vec::new();
+        for (w, &word) in self.cand_sets[usize::from(id)].iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let bit = word.trailing_zeros() as u16;
+                out.push((w as u16) * 64 + bit);
+                word &= word - 1;
+            }
+        }
+        out
     }
 
     /// Raw AC subset transition over unpadded patterns with failure
@@ -531,15 +588,15 @@ impl<'a> PatBuilder<'a> {
         // the anchor queued r positions back (reach 0 = current).
         let (next_raw, harvest) = self.raw_transition(old_raw, sym);
         let qlen = queue.len();
-        let mut fresh: Vec<u16> = Vec::new();
+        let mut fresh: u16 = 0;
         for (rid16, reach16) in harvest {
             let reach = usize::from(reach16);
             if reach == 0 {
-                fresh.push(rid16);
+                fresh = self.cand_with(fresh, rid16);
             } else if reach <= qlen {
                 if let Some(e) = queue.get_mut(qlen - reach) {
                     if e.dec_sig != u16::MAX {
-                        e.completed.push(rid16);
+                        e.cand = self.cand_with(e.cand, rid16);
                     }
                 }
             }
@@ -548,10 +605,9 @@ impl<'a> PatBuilder<'a> {
         if self.right_r == 0 {
             let mut out = IDENTITY_GID;
             if !is_pad {
-                fresh.sort_unstable();
-                fresh.dedup();
+                let completed = self.cand_rules(fresh);
                 let dec = self.sym_decided[usize::from(sym)];
-                let (o, eff_bt) = self.simulate(dec, &fresh, hist);
+                let (o, eff_bt) = self.simulate(dec, &completed, hist);
                 out = o;
                 hist = self.hist_transition_bt(hist, eff_bt);
             }
@@ -564,21 +620,19 @@ impl<'a> PatBuilder<'a> {
         if is_pad {
             queue.push(Entry {
                 dec_sig: u16::MAX,
-                completed: Vec::new(),
+                cand: 0,
             });
         } else {
             queue.push(Entry {
                 dec_sig: self.sym_decided[usize::from(sym)],
-                completed: fresh,
+                cand: fresh,
             });
         }
         let mut out = IDENTITY_GID;
         if queue.len() > self.right_r {
             let entry = queue.remove(0);
             if entry.dec_sig != u16::MAX {
-                let mut completed = entry.completed;
-                completed.sort_unstable();
-                completed.dedup();
+                let completed = self.cand_rules(entry.cand);
                 let (o, eff_bt) = self.simulate(entry.dec_sig, &completed, hist);
                 out = o;
                 hist = self.hist_transition_bt(hist, eff_bt);
@@ -1024,6 +1078,9 @@ fn build_pattern_machine(
         stages: stage_refs,
         flat_rules,
         rule_reach,
+        cand_sets: vec![vec![0u64; matched_words]],
+        cand_ids: BTreeMap::new(),
+        cand_cache: BTreeMap::new(),
         sym_decided,
         right_r,
         n_syms,
@@ -1545,6 +1602,7 @@ fn compile_inner(
             stats.left_summaries = b.left_summaries;
             stats.raw_subsets = partial.raw_subsets;
             stats.queue_configs = partial.queue_configs;
+            stats.queue_sig_configs = partial.queue_sig_configs;
             stats.right_radius = b.right_r;
             (b.next, b.out, b.n_syms, b.sym_of_class)
         }
@@ -1552,6 +1610,7 @@ fn compile_inner(
             stats.raw_subsets = partial.raw_subsets;
             stats.left_summaries = partial.hist_count;
             stats.queue_configs = partial.queue_configs;
+            stats.queue_sig_configs = partial.queue_sig_configs;
             stats.unminimized_states = partial.states_seen;
             let mut m = CompiledModel {
                 tier: Tier::Oracle,
