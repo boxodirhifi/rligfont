@@ -2214,9 +2214,14 @@ mod tests {
 
     /// Phase 1c gate: per-cell glyph equality vs harfrust (dev-dep)
     /// on corpus fonts, guard strings, and long runs. Features are
-    /// matched like-for-like on the per-cell path: calt on, liga/clig/
-    /// rlig/kern/locl off in harfrust (those lookups are routed Oracle
-    /// in the machine and merge cells by design). Skipped when
+    /// matched like-for-like with the machine's seeds (extract.rs
+    /// enables calt+liga+clig+rlig): all four are on in harfrust.
+    /// A harfrust cluster spanning more than one char is a merged
+    /// (non-per-cell) substitution; the machine routes those lookups
+    /// to the Oracle by design, so those cells are skipped explicitly.
+    /// Only non-per-cell lookups merge cells -- per-cell SingleSubst
+    /// inside liga/clig/rlig is compiled and must match exactly.
+    /// kern/locl stay off (not seeded by the machine). Skipped when
     /// RLIGFONT_CORPUS is unset or not a directory.
     #[cfg(not(miri))]
     #[test]
@@ -2306,9 +2311,9 @@ mod tests {
             let shaper = harfrust::ShaperFont::new(&hfont);
             let feats: Vec<Feature> = [
                 (b"calt", 1u32),
-                (b"liga", 0),
-                (b"clig", 0),
-                (b"rlig", 0),
+                (b"liga", 1),
+                (b"clig", 1),
+                (b"rlig", 1),
                 (b"kern", 0),
                 (b"locl", 0),
             ]
@@ -2356,16 +2361,27 @@ mod tests {
                     continue;
                 }
                 let infos = buf.glyph_infos();
-                let expected: Vec<u32> = infos.iter().map(|i| i.glyph_id).collect();
-                if expected.len() != raw_gids.len()
-                    || expected
-                        .iter()
-                        .zip(&machine_out)
-                        .any(|(&e, &m)| e != u32::from(m))
-                {
+                // Per-char expected glyphs; clusters spanning != 1 char
+                // are merged (non-per-cell) substitutions: skip them.
+                let n_chars = raw_gids.len();
+                let mut expected: Vec<Option<u32>> = vec![None; n_chars];
+                for (gi, info) in infos.iter().enumerate() {
+                    let start = info.cluster as usize;
+                    let end = infos
+                        .get(gi + 1)
+                        .map(|n| n.cluster as usize)
+                        .unwrap_or(n_chars);
+                    if end == start + 1 && start < n_chars {
+                        expected[start] = Some(info.glyph_id);
+                    }
+                }
+                let diverged = (0..n_chars)
+                    .any(|i| expected[i].is_some_and(|e| e != u32::from(machine_out[i])));
+                if diverged {
                     divergences += 1;
                     eprintln!(
-                        "DIVERGE {path:?} {text:?}: machine={machine_out:?} harfrust={expected:?} clusters={:?}",
+                        "DIVERGE {path:?} {text:?}: machine={machine_out:?} harfrust={:?} clusters={:?}",
+                        expected,
                         infos.iter().map(|i| i.cluster).collect::<Vec<_>>()
                     );
                 }
