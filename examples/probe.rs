@@ -90,6 +90,14 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
             if let Some(reason) = &s.disabled_reason {
                 println!("degradation reason = {reason}");
             }
+            if let Some(r) = &model.resolver {
+                println!(
+                    "resolver: {} stages, {} rules, max_seq = {}",
+                    r.stage_count(),
+                    r.rule_count(),
+                    r.max_seq()
+                );
+            }
             if let Some(m) = &model.machine {
                 println!(
                     "machine: {} states, {} classes (+pad), class_of table {} gids",

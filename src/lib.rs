@@ -17,9 +17,11 @@ pub mod extract;
 pub mod ir;
 pub mod machine;
 pub mod moore;
+pub mod resolver;
 
 pub use compile::{CompiledModel, ModelStats, OracleRoute, compile_font, compile_program};
 pub use machine::Machine;
+pub use resolver::{ResolveStats, ResolverScratch, RowResolver};
 
 /// Resource budgets (ENDGOAL §7 SR-2). Checked BEFORE allocating.
 pub const MAX_LOOKUPS: usize = 4096;

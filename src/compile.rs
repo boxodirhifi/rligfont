@@ -63,15 +63,20 @@ pub struct ModelStats {
     pub raw_subsets: usize,
     /// Distinct pending-queue configurations seen in BFS states.
     pub queue_configs: usize,
+    /// Resolver stage/rule counts (0 when no resolver is built).
+    pub resolver_stages: usize,
+    pub resolver_rules: usize,
     /// Step-3 diagnostic: distinct dec-sig-only windows.
     pub queue_sig_configs: usize,
     pub disabled_reason: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CompiledModel {
     pub tier: Tier,
     pub machine: Option<Machine>,
+    /// Two-pass row resolver (primary resolution path when present).
+    pub resolver: Option<crate::resolver::RowResolver>,
     pub stats: ModelStats,
     pub oracle_routes: Vec<OracleRoute>,
 }
@@ -98,6 +103,7 @@ fn disabled_model(reason: String, stats: ModelStats, routes: Vec<OracleRoute>) -
     CompiledModel {
         tier: Tier::Disabled,
         machine: None,
+        resolver: None,
         stats,
         oracle_routes: routes,
     }
@@ -1263,6 +1269,7 @@ fn compile_inner(
     let n_slots = program.lookups.len();
     let mut compiled = vec![false; n_slots];
     let mut routes: Vec<OracleRoute> = Vec::new();
+    let mut nested_marks: BTreeSet<u16> = BTreeSet::new();
     let body_of = |i: u16| -> Option<&LookupBody> {
         program
             .lookups
@@ -1314,13 +1321,22 @@ fn compile_inner(
             }
         }
         if nested {
-            routes.push(OracleRoute {
-                lookup: i,
-                reason: "nested contextual lookup record",
-            });
-            continue;
+            nested_marks.insert(i);
         }
         compiled[usize::from(i)] = true;
+    }
+
+    // Resolver snapshot: eligibility after only non-per-cell/flag
+    // routing. Nested and cyclic lookups remain enabled for the
+    // two-pass resolver (bounded by its nesting depth cap); the
+    // removals below apply to the flat-table path only.
+    let resolver_compiled = compiled.clone();
+    for &i in &nested_marks {
+        compiled[usize::from(i)] = false;
+        routes.push(OracleRoute {
+            lookup: i,
+            reason: "nested contextual lookup record",
+        });
     }
 
     // CALL graph cycles -> Oracle (§3g). Nodes are closure positions.
@@ -1399,41 +1415,42 @@ fn compile_inner(
     stats.backtrack_radius = left_r;
     stats.right_radius = right_r;
 
-    // Glyph quotient.
-    let quotient: Quotient = match crate::classes::quotient(
+    // Glyph quotient (table path only; the resolver works on raw
+    // glyphs and does not need it). Failure here skips the table
+    // attempt but must not disable the resolver.
+    let mut quotient_reason = String::new();
+    let quotient_opt: Option<Quotient> = match crate::classes::quotient(
         &program,
         &compiled,
         caps.max_relevant,
         caps.max_classes,
         fuel,
     ) {
-        Ok(q) => q,
+        Ok(q) => Some(q),
         Err(CompileError::ClassesExceeded) => {
-            return Ok(disabled_model(
-                "cap exceeded: classes".into(),
-                stats,
-                routes,
-            ));
+            quotient_reason = "cap exceeded: classes".into();
+            None
         }
         Err(CompileError::CapExceeded(w)) => {
-            return Ok(disabled_model(format!("cap exceeded: {w}"), stats, routes));
+            quotient_reason = format!("cap exceeded: {w}");
+            None
         }
         Err(CompileError::FuelExhausted) => {
-            return Ok(disabled_model(
-                "compile fuel exhausted".into(),
-                stats,
-                routes,
-            ));
+            quotient_reason = "compile fuel exhausted".into();
+            None
         }
         Err(e) => return Err(e),
     };
-    stats.n_classes = usize::from(quotient.n_classes);
+    stats.n_classes = quotient_opt
+        .as_ref()
+        .map_or(0, |q| usize::from(q.n_classes));
 
-    // Routing pre-checks for the pattern-state builder (Phase 1b):
+    // Routing pre-checks for the flat-table builder only (Phase 1b):
     // deferred writes (sequence_index>0), anchors unreachable from raw
     // cmap input, and record outputs that are not constant over the
-    // anchor set (per stage projection) route their lookup to Oracle.
-    {
+    // anchor set (per stage projection) route their lookup to Oracle
+    // in the table path. The two-pass resolver re-enables all three.
+    if let Some(quotient) = &quotient_opt {
         let stage_singles: Vec<&LookupBody> = stages
             .iter()
             .filter_map(|&li| {
@@ -1556,156 +1573,167 @@ fn compile_inner(
     // Data-flow self-feed count (diagnostic; the window carries state).
     stats.dataflow_self_feed_lookups = count_self_feed(&program, &compiled, &closure, fuel);
 
-    if stats.compiled_lookups == 0 {
-        if routes.is_empty() {
-            // Valid program, nothing to do: identity machine.
-            let machine = Machine::identity(quotient.n_classes.max(1), quotient.class_of)?;
-            stats.n_states = 1;
-            return Ok(CompiledModel {
-                tier: Tier::Transducer,
-                machine: Some(machine),
-                stats,
-                oracle_routes: routes,
+    // Flat-table attempt (retained for fonts that compile under cap;
+    // also serves as a comparison path). Guard policy (3b): never
+    // route out a veto to fit a budget; cap excess bails this path to
+    // the resolver below, never to a gutted machine.
+    let n_classes = quotient_opt
+        .as_ref()
+        .map_or(0, |q| usize::from(q.n_classes));
+    let alphabet = n_classes + 1;
+    let mut table_machine: Option<Machine> = None;
+    let mut table_reason = quotient_reason;
+    if let Some(quotient) = quotient_opt {
+        let mut partial = PartialStats::default();
+        let built = build_pattern_machine(
+            &program,
+            &compiled,
+            &stages,
+            &quotient,
+            caps,
+            fuel,
+            &mut partial,
+        );
+        match built {
+            Ok(b) => {
+                stats.ac_nodes = b.ac_nodes;
+                stats.pattern_len_total = b.pattern_len_total;
+                stats.unminimized_states = b.unminimized;
+                stats.left_summaries = b.left_summaries;
+                stats.raw_subsets = partial.raw_subsets;
+                stats.queue_configs = partial.queue_configs;
+                stats.right_radius = b.right_r;
+                let (next_flat, out_flat, n_syms, sym_of_class) =
+                    (b.next, b.out, b.n_syms, b.sym_of_class);
+                // Moore fuel estimate: ~alphabet ops per state per round.
+                let moore_est = (stats.unminimized_states as u64)
+                    .saturating_mul((usize::from(n_syms) + 1) as u64)
+                    .saturating_mul(8);
+                if moore_est > fuel.remaining {
+                    table_reason = "minimized machine (fuel estimate)".into();
+                } else {
+                    match crate::moore::minimize(
+                        &next_flat,
+                        &out_flat,
+                        usize::from(n_syms) + 1,
+                        caps.max_states,
+                        fuel,
+                    ) {
+                        Ok((min_next, min_out, _map)) => {
+                            let s_alphabet = usize::from(n_syms) + 1;
+                            let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
+                            let mut exp_next = vec![0u16; m_states * alphabet];
+                            let mut exp_out = vec![0u16; m_states * alphabet];
+                            for st in 0..m_states {
+                                for c in 0..n_classes {
+                                    let src = usize::from(sym_of_class[c]);
+                                    exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
+                                    exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
+                                }
+                                exp_next[st * alphabet + n_classes] =
+                                    min_next[st * s_alphabet + usize::from(n_syms)];
+                                exp_out[st * alphabet + n_classes] =
+                                    min_out[st * s_alphabet + usize::from(n_syms)];
+                            }
+                            let m = Machine::new(
+                                exp_next,
+                                exp_out,
+                                quotient.n_classes,
+                                quotient.class_of,
+                            )?;
+                            stats.n_states = usize::from(m.n_states());
+                            table_machine = Some(m);
+                        }
+                        Err(CompileError::StatesExceeded) => {
+                            table_reason = "minimized machine".into();
+                        }
+                        Err(CompileError::FuelExhausted) => {
+                            table_reason = "compile fuel exhausted".into();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(CompileError::StatesExceeded) => {
+                stats.raw_subsets = partial.raw_subsets;
+                stats.left_summaries = partial.hist_count;
+                stats.queue_configs = partial.queue_configs;
+                stats.unminimized_states = partial.states_seen;
+                table_reason = "pattern-state construction".into();
+            }
+            Err(CompileError::FuelExhausted) => {
+                table_reason = "compile fuel exhausted".into();
+            }
+            Err(CompileError::CapExceeded(what)) => {
+                table_reason = format!("cap exceeded: {what}");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Two-pass row resolver (primary resolution path): built
+    // regardless of the table outcome whenever fuel allows an attempt.
+    let resolver_stages: Vec<u16> = seeds
+        .iter()
+        .copied()
+        .filter(|&i| {
+            resolver_compiled
+                .get(usize::from(i))
+                .copied()
+                .unwrap_or(false)
+        })
+        .collect();
+    let mut resolver: Option<crate::resolver::RowResolver> = None;
+    match crate::resolver::build_resolver(&program, &resolver_compiled, &resolver_stages, fuel) {
+        Ok(r) => {
+            stats.resolver_stages = r.stage_count();
+            stats.resolver_rules = r.rule_count();
+            resolver = Some(r);
+        }
+        Err(CompileError::FuelExhausted) => {
+            if table_reason.is_empty() {
+                table_reason = "compile fuel exhausted".into();
+            }
+        }
+        Err(CompileError::CapExceeded(what)) => {
+            if table_reason.is_empty() {
+                table_reason = format!("cap exceeded: {what}");
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
+    stats.compiled_lookups = stages.len();
+    if resolver.is_some() || table_machine.is_some() {
+        if resolver.is_some() {
+            routes.retain(|r| {
+                !resolver_compiled
+                    .get(usize::from(r.lookup))
+                    .copied()
+                    .unwrap_or(false)
             });
         }
+        stats.oracle_lookups = routes.len();
         return Ok(CompiledModel {
-            tier: Tier::Oracle,
-            machine: None,
+            tier: Tier::Transducer,
+            machine: table_machine,
+            resolver,
             stats,
             oracle_routes: routes,
         });
     }
-
-    // Pattern-state construction (Phase 1c): single full-reach
-    // attempt. Guard-preserving cap policy (3b): never route out a
-    // veto (`ignore sub` guard) to fit a budget. Lookups are routed
-    // whole only (pre-checks above). If the full closure exceeds the
-    // state cap the tier is Oracle (ENDGOAL 3k bail-out), never a
-    // partially-gutted machine.
-    let n_classes = quotient.n_classes;
-    let alphabet = usize::from(n_classes) + 1;
-    let mut partial = PartialStats::default();
-    let built = build_pattern_machine(
-        &program,
-        &compiled,
-        &stages,
-        &quotient,
-        caps,
-        fuel,
-        &mut partial,
-    );
-    let (next_flat, out_flat, n_syms, sym_of_class) = match built {
-        Ok(b) => {
-            stats.ac_nodes = b.ac_nodes;
-            stats.pattern_len_total = b.pattern_len_total;
-            stats.unminimized_states = b.unminimized;
-            stats.left_summaries = b.left_summaries;
-            stats.raw_subsets = partial.raw_subsets;
-            stats.queue_configs = partial.queue_configs;
-            stats.queue_sig_configs = partial.queue_sig_configs;
-            stats.right_radius = b.right_r;
-            (b.next, b.out, b.n_syms, b.sym_of_class)
-        }
-        Err(CompileError::StatesExceeded) => {
-            stats.raw_subsets = partial.raw_subsets;
-            stats.left_summaries = partial.hist_count;
-            stats.queue_configs = partial.queue_configs;
-            stats.queue_sig_configs = partial.queue_sig_configs;
-            stats.unminimized_states = partial.states_seen;
-            let mut m = CompiledModel {
-                tier: Tier::Oracle,
-                machine: None,
-                stats,
-                oracle_routes: routes,
-            };
-            m.stats.disabled_reason = Some("state cap exceeded: pattern-state construction".into());
-            return Ok(m);
-        }
-        Err(CompileError::FuelExhausted) => {
-            return Ok(disabled_model(
-                "compile fuel exhausted".into(),
-                stats,
-                routes,
-            ));
-        }
-        Err(CompileError::CapExceeded(what)) => {
-            return Ok(disabled_model(
-                format!("cap exceeded: {what}"),
-                stats,
-                routes,
-            ));
-        }
-        Err(e) => return Err(e),
-    };
-    // Moore fuel estimate: ~alphabet ops per state per round. Skip
-    // doomed Moore runs (tier Oracle) instead of burning the budget.
-    let moore_est = (stats.unminimized_states as u64)
-        .saturating_mul((usize::from(n_syms) + 1) as u64)
-        .saturating_mul(8);
-    if moore_est > fuel.remaining {
-        let mut m = CompiledModel {
-            tier: Tier::Oracle,
-            machine: None,
-            stats,
-            oracle_routes: routes,
-        };
-        m.stats.disabled_reason = Some("state cap exceeded: minimized machine (fuel)".into());
-        return Ok(m);
+    if table_reason.contains("fuel") {
+        return Ok(disabled_model(table_reason, stats, routes));
     }
-    let (min_next, min_out, _map) = match crate::moore::minimize(
-        &next_flat,
-        &out_flat,
-        usize::from(n_syms) + 1,
-        caps.max_states,
-        fuel,
-    ) {
-        Ok(v) => v,
-        Err(CompileError::StatesExceeded) => {
-            let mut m = CompiledModel {
-                tier: Tier::Oracle,
-                machine: None,
-                stats,
-                oracle_routes: routes,
-            };
-            m.stats.disabled_reason = Some("state cap exceeded: minimized machine".into());
-            return Ok(m);
-        }
-        Err(CompileError::FuelExhausted) => {
-            return Ok(disabled_model(
-                "compile fuel exhausted".into(),
-                stats,
-                routes,
-            ));
-        }
-        Err(e) => return Err(e),
-    };
-    // Expand the minimized symbol machine to the quotient-class
-    // alphabet (classes sharing a raw signature share transitions).
-    let s_alphabet = usize::from(n_syms) + 1;
-    let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
-    let mut exp_next = vec![0u16; m_states * alphabet];
-    let mut exp_out = vec![0u16; m_states * alphabet];
-    for st in 0..m_states {
-        for c in 0..usize::from(n_classes) {
-            let src = usize::from(sym_of_class[c]);
-            exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
-            exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
-        }
-        exp_next[st * alphabet + usize::from(n_classes)] =
-            min_next[st * s_alphabet + usize::from(n_syms)];
-        exp_out[st * alphabet + usize::from(n_classes)] =
-            min_out[st * s_alphabet + usize::from(n_syms)];
-    }
-    let machine = Machine::new(exp_next, exp_out, n_classes, quotient.class_of)?;
-    stats.n_states = usize::from(machine.n_states());
-    stats.compiled_lookups = stages.len();
-    stats.oracle_lookups = routes.len();
-    Ok(CompiledModel {
-        tier: Tier::Transducer,
-        machine: Some(machine),
+    let mut m = CompiledModel {
+        tier: Tier::Oracle,
+        machine: None,
+        resolver: None,
         stats,
         oracle_routes: routes,
-    })
+    };
+    m.stats.disabled_reason = Some(format!("state cap exceeded: {table_reason}"));
+    Ok(m)
 }
 
 /// Count compiled contextual lookups whose produced glyphs intersect
@@ -2015,7 +2043,7 @@ mod tests {
     }
 
     #[test]
-    fn call_cycle_routes_to_oracle() {
+    fn call_cycle_resolves_via_depth_cap() {
         let mk = |idx: u16, tgt: u16| Lookup {
             index: idx,
             raw_type: 6,
@@ -2038,9 +2066,17 @@ mod tests {
         p.lookups = vec![Some(mk(0, 1)), Some(mk(1, 0))];
         p.feature_lookups = vec![0];
         let model = compile_program(p).unwrap();
-        assert_eq!(model.tier, Tier::Oracle);
-        assert!(model.machine.is_none());
-        assert_eq!(model.oracle_routes.len(), 2);
+        // Two-pass resolver handles cyclic nesting with its depth cap
+        // (table path still routes the cycle, resolver re-enables it).
+        assert_eq!(model.tier, Tier::Transducer);
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        let out = resolver.resolve_row(&[10], &[false], &mut scratch);
+        assert_eq!(
+            out,
+            vec![10],
+            "depth-capped cycle must terminate as identity"
+        );
     }
 
     #[test]
@@ -2145,7 +2181,7 @@ mod tests {
 
     #[cfg(not(miri))]
     #[test]
-    fn corpus_fonts_compile_under_cap() {
+    fn corpus_fonts_reach_transducer() {
         let Some(corpus) = corpus_dir() else {
             eprintln!("skipping: set RLIGFONT_CORPUS");
             return;
@@ -2189,14 +2225,19 @@ mod tests {
             checked += 1;
             let model = compile_font(&bytes).unwrap();
             // Phase 1c: tier is no longer gated on Transducer alone
-            // (the harfrust differential is the gate); every corpus
-            // font must compile under cap, and any machine present
-            // must respect MAX_STATES.
-            assert!(
-                matches!(model.tier, Tier::Transducer | Tier::Oracle),
-                "{path:?}: tier must be Transducer or Oracle (got {:?}, reason {:?})",
+            // Every corpus font must reach Transducer (table machine
+            // or two-pass resolver); any table machine present must
+            // respect MAX_STATES.
+            assert_eq!(
+                model.tier,
+                Tier::Transducer,
+                "{path:?} must reach Transducer (got {:?}, reason {:?})",
                 model.tier,
                 model.stats.disabled_reason
+            );
+            assert!(
+                model.machine.is_some() || model.resolver.is_some(),
+                "{path:?}: machine or resolver must be present"
             );
             if model.machine.is_some() {
                 assert!(
@@ -2281,8 +2322,12 @@ mod tests {
             "<-",
             "<=",
         ];
-        let mut divergences = 0usize;
+        let mut glyph_mismatches = 0usize;
+        let mut fonts_on_oracle = 0usize;
         let mut checked_fonts = 0usize;
+        let mut total_rule_tests = 0usize;
+        let mut total_cells = 0usize;
+        let mut max_tests_per_cell = 0usize;
         for name in font_names {
             let mut path = None;
             for root in &roots {
@@ -2298,11 +2343,12 @@ mod tests {
             };
             checked_fonts += 1;
             let model = compile_font(&bytes).unwrap();
-            let Some(machine) = model.machine.as_ref() else {
-                divergences += 1;
-                eprintln!("DIVERGE {path:?}: tier {:?}", model.tier);
+            if model.machine.is_none() && model.resolver.is_none() {
+                fonts_on_oracle += 1;
+                eprintln!("ORACLE {path:?}: tier {:?}", model.tier);
                 continue;
-            };
+            }
+            let mut scratch = crate::resolver::ResolverScratch::default();
             let delay = model.stats.right_radius;
             let font_ref = FontRef::new(&bytes).unwrap();
             let cmap = font_ref.cmap().unwrap();
@@ -2329,25 +2375,39 @@ mod tests {
                             .unwrap_or(0)
                     })
                     .collect();
-                let mut state = machine.initial_state();
-                let mut outs: Vec<u16> = Vec::new();
-                for &g in &raw_gids {
-                    let (o, ns) = machine.step(state, machine.class_of(g));
-                    outs.push(o);
-                    state = ns;
-                }
-                for _ in 0..delay {
-                    let (o, ns) = machine.step(state, machine.pad_class());
-                    outs.push(o);
-                    state = ns;
-                }
-                // outs[delay + i] is cell i's output (IDENTITY = raw gid).
-                let machine_out: Vec<u16> = (0..raw_gids.len())
-                    .map(|i| {
-                        let o = outs[delay + i];
-                        if o == IDENTITY_GID { raw_gids[i] } else { o }
-                    })
-                    .collect();
+                let machine_out: Vec<u16> = if let Some(resolver) = model.resolver.as_ref() {
+                    // Breaks: none within these single-segment strings.
+                    let breaks = vec![false; raw_gids.len()];
+                    let out = resolver.resolve_row(&raw_gids, &breaks, &mut scratch);
+                    total_rule_tests += scratch.stats.rule_tests;
+                    total_cells += raw_gids.len();
+                    if !raw_gids.is_empty() {
+                        max_tests_per_cell =
+                            max_tests_per_cell.max(scratch.stats.rule_tests / raw_gids.len());
+                    }
+                    out
+                } else {
+                    let machine = model.machine.as_ref().unwrap();
+                    let mut state = machine.initial_state();
+                    let mut outs: Vec<u16> = Vec::new();
+                    for &g in &raw_gids {
+                        let (o, ns) = machine.step(state, machine.class_of(g));
+                        outs.push(o);
+                        state = ns;
+                    }
+                    for _ in 0..delay {
+                        let (o, ns) = machine.step(state, machine.pad_class());
+                        outs.push(o);
+                        state = ns;
+                    }
+                    // outs[delay + i] is cell i's output (IDENTITY = raw gid).
+                    (0..raw_gids.len())
+                        .map(|i| {
+                            let o = outs[delay + i];
+                            if o == IDENTITY_GID { raw_gids[i] } else { o }
+                        })
+                        .collect()
+                };
                 let mut buf = harfrust::Buffer::new();
                 buf.push_str(text);
                 buf.guess_segment_properties();
@@ -2356,7 +2416,7 @@ mod tests {
                 if harfrust::shape(&shaper, &mut buf, ShapeOptions::default().features(&feats))
                     .is_err()
                 {
-                    divergences += 1;
+                    glyph_mismatches += 1;
                     eprintln!("DIVERGE {path:?} {text:?}: harfrust shape error");
                     continue;
                 }
@@ -2378,7 +2438,7 @@ mod tests {
                 let diverged = (0..n_chars)
                     .any(|i| expected[i].is_some_and(|e| e != u32::from(machine_out[i])));
                 if diverged {
-                    divergences += 1;
+                    glyph_mismatches += 1;
                     eprintln!(
                         "DIVERGE {path:?} {text:?}: machine={machine_out:?} harfrust={:?} clusters={:?}",
                         expected,
@@ -2391,15 +2451,24 @@ mod tests {
             checked_fonts >= 1,
             "RLIGFONT_CORPUS contained none of the corpus fonts"
         );
+        eprintln!(
+            "differential: glyph_mismatches={glyph_mismatches} fonts_on_oracle={fonts_on_oracle} \
+             mean_rule_tests_per_cell={:.2} max_rule_tests_per_cell={max_tests_per_cell}",
+            if total_cells > 0 {
+                total_rule_tests as f64 / total_cells as f64
+            } else {
+                0.0
+            }
+        );
         assert_eq!(
-            divergences, 0,
-            "{divergences} harfrust divergences (see stderr)"
+            glyph_mismatches, 0,
+            "{glyph_mismatches} harfrust glyph mismatches (see stderr)"
         );
     }
 
     #[test]
-    fn state_cap_bails_to_oracle() {
-        // Cap of 1 state on the guard program (needs >1): Oracle tier.
+    fn table_cap_falls_back_to_resolver() {
+        // Cap of 1 state on the guard program (needs >1): table bails, resolver applies.
         let mut p = Program {
             num_glyphs: 300,
             ..Default::default()
@@ -2429,6 +2498,10 @@ mod tests {
         ];
         p.feature_lookups = vec![1];
         let model = compile_program_with(p, COMPILE_FUEL, 1, crate::MAX_CLASSES).unwrap();
-        assert_eq!(model.tier, Tier::Oracle);
+        // Table path exceeds the 1-state cap; the two-pass resolver
+        // (no state cap) provides the Transducer tier instead.
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.machine.is_none());
+        assert!(model.resolver.is_some());
     }
 }
