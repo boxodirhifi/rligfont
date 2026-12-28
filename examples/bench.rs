@@ -265,7 +265,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!();
 
     let mut results: Vec<BenchRow> = Vec::new();
-    let mut machine_results: Vec<(String, String, f64, f64)> = Vec::new();
+    let mut machine_results: Vec<(String, String, f64, f64, u16, u16, usize)> = Vec::new();
     let mut found_fonts = 0usize;
     for name in font_names {
         let Some(path) = roots
@@ -463,7 +463,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                     mtimed.push(start.elapsed());
                 }
                 let (m_med_ms, _m_p99_ms, m_ns) = summarize(mtimed);
-                machine_results.push((name.to_string(), workload.name.to_string(), m_med_ms, m_ns));
+                machine_results.push((
+                    name.to_string(),
+                    workload.name.to_string(),
+                    m_med_ms,
+                    m_ns,
+                    m.n_states(),
+                    m.n_classes(),
+                    m.table_bytes(),
+                ));
             }
 
             // Merged-cell and mismatch pass (one deterministic frame,
@@ -580,13 +588,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!();
     println!("== Flat machine (opt-in, experimental/uncertified; separate from resolver) ==");
     println!(
-        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>8}",
-        "font", "load", "med ms/frm", "ns/cell", "states", "symbols"
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>8} {:>10}",
+        "font", "load", "med ms/frm", "ns/cell", "states", "symbols", "bytes"
     );
-    for (font, load, med_ms, ns_cell) in &machine_results {
+    for (font, load, med_ms, ns_cell, states, symbols, bytes) in &machine_results {
         println!(
-            "{:<34} {:>9} {:>12.4} {:>12.2} {:>10} {:>8}",
-            font, load, med_ms, ns_cell, "-", "-"
+            "{:<34} {:>9} {:>12.4} {:>12.2} {:>10} {:>8} {:>10}",
+            font, load, med_ms, ns_cell, states, symbols, bytes
         );
     }
     if machine_results.is_empty() {
