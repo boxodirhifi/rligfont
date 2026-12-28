@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use harfrust::{Buffer, Direction, Feature, Script, ShapeOptions, ShapePlan, ShaperFont};
 use read_fonts::types::Tag;
 use read_fonts::{FontRef, TableProvider};
-use rligfont::{ResolverScratch, compile_font};
+use rligfont::{CompileOptions, ResolverScratch, compile_font, compile_font_with_options};
 
 const ROWS: usize = 50;
 const COLS: usize = 200;
@@ -210,6 +210,9 @@ struct BenchRow {
     harf_p99_ms: f64,
     harf_ns_per_cell: f64,
     ratio: f64,
+    compile_ms: f64,
+    merged_cells: usize,
+    mismatch_rows: usize,
 }
 
 fn corpus_roots(corpus: PathBuf) -> Vec<PathBuf> {
@@ -262,6 +265,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!();
 
     let mut results: Vec<BenchRow> = Vec::new();
+    let mut machine_results: Vec<(String, String, f64, f64, u16, u16, usize)> = Vec::new();
     let mut found_fonts = 0usize;
     for name in font_names {
         let Some(path) = roots
@@ -274,7 +278,18 @@ fn run() -> Result<(), Box<dyn Error>> {
         };
         found_fonts += 1;
         let bytes = std::fs::read(&path)?;
-        let model = compile_font(&bytes)?;
+        let mut compile_times: Vec<Duration> = Vec::new();
+        let mut model_opt = None;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let m = compile_font(&bytes)?;
+            compile_times.push(t0.elapsed());
+            model_opt = Some(m);
+        }
+        compile_times.sort_unstable();
+        let compile_ms = compile_times[compile_times.len() / 2].as_secs_f64() * 1e3;
+        println!("compile {name}: {compile_ms:.3} ms (median of 3, default options)");
+        let model = model_opt.expect("compiled at least once");
         let resolver = model.resolver.as_ref().ok_or_else(|| {
             format!(
                 "{name}: compiled model has no resolver (tier {:?})",
@@ -310,6 +325,26 @@ fn run() -> Result<(), Box<dyn Error>> {
             &features,
         );
         let mut hbuffer = Buffer::new();
+        // Flat machine (opt-in, experimental): compiled separately and
+        // reported separately from the resolver; never mixed into the
+        // resolver timing above.
+        let machine_model = compile_font_with_options(
+            &bytes,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )?;
+        let machine = machine_model.machine.as_ref();
+        let machine_delay = machine_model.stats.right_radius;
+        if let Some(m) = machine {
+            println!(
+                "machine {name}: states={} symbols={} table_bytes={}",
+                m.n_states(),
+                m.n_classes(),
+                m.table_bytes()
+            );
+        }
 
         for workload in &workloads {
             let row_gids: Vec<Vec<u16>> = workload
@@ -402,6 +437,84 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let (harf_med_ms, harf_p99_ms, harf_ns_per_cell) = summarize(harf_times);
 
+            if let Some(m) = machine {
+                let run_machine = |m: &rligfont::Machine| {
+                    for row in &row_gids {
+                        let mut state = m.initial_state();
+                        for &g in row {
+                            let (o, ns) = m.step(state, m.class_of(g));
+                            black_box(o);
+                            state = ns;
+                        }
+                        for _ in 0..machine_delay {
+                            let (o, ns) = m.step(state, m.pad_class());
+                            black_box(o);
+                            state = ns;
+                        }
+                    }
+                };
+                for _ in 0..WARMUP_FRAMES {
+                    run_machine(m);
+                }
+                let mut mtimed = Vec::with_capacity(ITERATIONS);
+                for _ in 0..ITERATIONS {
+                    let start = Instant::now();
+                    run_machine(m);
+                    mtimed.push(start.elapsed());
+                }
+                let (m_med_ms, _m_p99_ms, m_ns) = summarize(mtimed);
+                machine_results.push((
+                    name.to_string(),
+                    workload.name.to_string(),
+                    m_med_ms,
+                    m_ns,
+                    m.n_states(),
+                    m.n_classes(),
+                    m.table_bytes(),
+                ));
+            }
+
+            // Merged-cell and mismatch pass (one deterministic frame,
+            // untimed): harfrust clusters spanning >1 char count as
+            // merged cells; per-cell mismatches vs resolver counted on
+            // single-char clusters, excluding budget-exhausted rows.
+            let mut merged_cells = 0usize;
+            let mut mismatch_rows = 0usize;
+            for (row_text, row_gids) in workload.rows.iter().zip(&row_gids) {
+                let plain = resolver.resolve_row(row_gids, &breaks, &mut scratch);
+                let exhausted = scratch.stats.exhausted;
+                hbuffer.clear();
+                hbuffer.set_direction(Direction::LeftToRight);
+                hbuffer.set_script(Some(Script::LATIN));
+                hbuffer.push_str(row_text);
+                harfrust::shape(
+                    &shaper,
+                    &mut hbuffer,
+                    ShapeOptions::new().plan(Some(&plan)).features(&features),
+                )?;
+                let infos = hbuffer.glyph_infos();
+                let mut expected: Vec<Option<u32>> = vec![None; row_gids.len()];
+                for (gi, info) in infos.iter().enumerate() {
+                    let start = info.cluster as usize;
+                    let end = infos
+                        .get(gi + 1)
+                        .map(|n| n.cluster as usize)
+                        .unwrap_or(row_text.len());
+                    if end > start + 1 {
+                        merged_cells += end - start;
+                    } else if end == start + 1 && start < row_gids.len() {
+                        expected[start] = Some(info.glyph_id);
+                    }
+                }
+                if !exhausted {
+                    let row_mismatch = (0..row_gids.len())
+                        .any(|i| expected[i].is_some_and(|e| e != u32::from(plain[i])));
+                    if row_mismatch {
+                        mismatch_rows += 1;
+                    }
+                }
+            }
+
             results.push(BenchRow {
                 font: name.to_string(),
                 workload: workload.name,
@@ -415,6 +528,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 harf_p99_ms,
                 harf_ns_per_cell,
                 ratio: med_ms / harf_med_ms,
+                compile_ms,
+                merged_cells,
+                mismatch_rows,
             });
         }
     }
@@ -424,7 +540,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     println!("== Resolver (median/p99; single frame = {ROWS}x{COLS} = {CELLS} cells) ==");
     println!(
-        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>13} {:>10} {:>14}",
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>13} {:>10} {:>14} {:>10} {:>10}",
         "font",
         "load",
         "res ms/frm",
@@ -432,11 +548,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         "res ns/cell",
         "rule-tests/c",
         "exh rows",
-        "alloc/resolve"
+        "alloc/resolve",
+        "mismatch",
+        "comp ms"
     );
     for r in &results {
         println!(
-            "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>13.2} {:>10} {:>14.2}",
+            "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>13.2} {:>10} {:>14.2} {:>10} {:>10.3}",
             r.font,
             r.workload,
             r.med_ms,
@@ -444,20 +562,43 @@ fn run() -> Result<(), Box<dyn Error>> {
             r.ns_per_cell,
             r.rule_tests_per_cell,
             r.exhausted_rows,
-            r.allocs_per_resolve
+            r.allocs_per_resolve,
+            r.mismatch_rows,
+            r.compile_ms
         );
     }
     println!();
     println!("== Harfrust (cached ShapePlan, separate timing; same 50x200-cell frames) ==");
     println!(
-        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>18}",
-        "font", "load", "med ms/frm", "p99 ms/frm", "ns/cell", "resolver:harfrust"
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>18} {:>10}",
+        "font", "load", "med ms/frm", "p99 ms/frm", "ns/cell", "resolver:harfrust", "merged"
     );
     for r in &results {
         println!(
-            "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>18.2}",
-            r.font, r.workload, r.harf_med_ms, r.harf_p99_ms, r.harf_ns_per_cell, r.ratio
+            "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>18.2} {:>10}",
+            r.font,
+            r.workload,
+            r.harf_med_ms,
+            r.harf_p99_ms,
+            r.harf_ns_per_cell,
+            r.ratio,
+            r.merged_cells
         );
+    }
+    println!();
+    println!("== Flat machine (opt-in, experimental/uncertified; separate from resolver) ==");
+    println!(
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>8} {:>10}",
+        "font", "load", "med ms/frm", "ns/cell", "states", "symbols", "bytes"
+    );
+    for (font, load, med_ms, ns_cell, states, symbols, bytes) in &machine_results {
+        println!(
+            "{:<34} {:>9} {:>12.4} {:>12.2} {:>10} {:>8} {:>10}",
+            font, load, med_ms, ns_cell, states, symbols, bytes
+        );
+    }
+    if machine_results.is_empty() {
+        println!("(no flat machine built for any corpus font under the state cap)");
     }
     println!();
     println!(

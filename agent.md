@@ -46,6 +46,25 @@ Standalone Rust crate first; integration later.
   strings + differential strings per font (5,751 compared rows/font,
   0 exhausted exemptions needed on those rows). Strict harfrust
   differential unchanged and green.
+- Audit fixes on branch `fix/audit-ec5750c` (not pushed):
+  P0: sym_of_class fallback fixed (real raw symbol or typed error;
+  regression test reproduced panic first). `compile_program`
+  validates num_glyphs <= u16::MAX (TooManyGlyphs) and every IR GID
+  < num_glyphs (InvalidTransition) before allocation — also makes
+  the u16::MAX identity sentinel unreachable by valid outputs.
+  P1: flat-table attempt + quotient + self-feed count are opt-in via
+  `CompileOptions` (default off; machine tests opt in explicitly).
+  Compact machine representation applied (Monaspace 208,644 -> 10,644
+  bytes; Iosevka 118,192 -> 99,356 bytes). Resolver: CSR glyph->stage
+  index with incrementally maintained per-stage candidate positions
+  (changed-position tracking, adaptive scan fallback for dense rows,
+  threshold 2 pushes/cell); bench code 26-51 ns/cell all fonts,
+  plain 9-50, operators 27-493 (within ~5% of scan-only on dense
+  rows); still 1 alloc/resolve. P2: flat-machine equivalence gate
+  pins divergences (Monaspace diff 1/long 4; Iosevka diff 22/long 5);
+  machine marked EXPERIMENTAL/UNCERTIFIED, opt-in only, reported
+  separately in bench (~2.2 ns/cell where built). Results in
+  `bench-results.csv` (5 release runs, median-of-medians).
 - GSUB type 8 (`ReverseChainSingleSubst` Format1) implemented as a resolver
   stage:
   - IR: `LookupBody::Reverse(Vec<ReverseSubtable>)`; `ReverseSubtable` has
@@ -174,13 +193,15 @@ Standalone Rust crate first; integration later.
   timed iterations, median/p99; workloads plain (prose), operators (operator
   tokens), code (ASCII-normalized first 10k chars of `src/compile.rs`).
   Harfrust measured separately with one cached `ShapePlan` per font and reused
-  `Buffer`. CPU: `AMD Ryzen 5 7535HS with Radeon Graphics`.
-  Rewritten resolver (final run): plain 54-158 ns/cell, operators
-  41-490 ns/cell, code 47-200 ns/cell (Monaspace/Iosevka code under the
-  100 ns/cell target at 47/85; Fira/Cascadia/JetBrains code 133-200).
-  Resolver:harfrust ratios 0.25-3.63 — comparable to HarfBuzz cached-plan
-  (44-637 ns/cell), faster on operators for most fonts. Old resolver was
-  ~1,300-50,000 ns/cell on these workloads. No exhausted rows; 1 alloc/resolve.
+  `Buffer`; flat machine (opt-in compile) reported separately. Compile ms
+  (median of 3, default options), merged-cell counts, and in-budget
+  mismatch rows are reported per workload. Five-run medians are committed in
+  `bench-results.csv`. CPU: `AMD Ryzen 5 7535HS with Radeon Graphics`.
+  Final medians: resolver plain 9-50 ns/cell, operators 27-493, code
+  26-51 (all code under 100 ns/cell target); resolver:harfrust 0.04-0.80
+  (resolver faster than cached-plan HarfBuzz on all 18 combos in the
+  5-run medians except none — ratios all <1). Compile 0.55-1.67 ms/font
+  default path. Mismatches 0, exhausted rows 0, alloc/resolve 1.00.
 - Tooling: cargo fmt --check, clippy -D warnings, cargo test --all (51 tests
   with RLIGFONT_CORPUS, including corpus+differential), cargo audit, cargo
   deny check, cargo +nightly miri test (2 known deep tests skipped) all green
@@ -306,3 +327,12 @@ Decisions already locked in Phase 1 (do not re-litigate):
   byte-identical) green. Bench: 35-490 ns/cell across workloads (code
   47-200), resolver:harfrust 0.25-3.63 with cached plan. 52 tests + all
   gates green (fmt/clippy/audit/deny/miri).
+- 2026-12-28 (audit branch fix/audit-ec5750c): P0 panic + glyph-count/GID
+  validation (typed errors, sentinel collision closed); flat-table and
+  self-feed diagnostic made opt-in via CompileOptions (compile 25-37ms ->
+  0.55-1.67ms on complex fonts); compact machine tables (19.6x Monaspace,
+  1.19x Iosevka); resolver CSR glyph->stage index with incremental
+  candidate maintenance (code 26-51 ns/cell, plain 9-50, operators
+  27-493); flat-machine equivalence gate pins uncertified divergences.
+  Gates: fmt/clippy/build-release/test-release (62, corpus, single-thread)
+  /audit/deny/miri (55) all green. Not pushed.

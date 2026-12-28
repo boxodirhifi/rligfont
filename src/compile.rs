@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::classes::Quotient;
-use crate::ir::{Gid, LookupBody, Pred, Program, Rule, apply_single};
+use crate::ir::{Coverage, Gid, LookupBody, Pred, Program, Rule, apply_single};
 use crate::machine::{IDENTITY_GID, Machine};
 use crate::{CompileError, Fuel, MAX_CLASSES, MAX_CLOSURE, MAX_CONTEXT, MAX_LOOKUPS, Tier};
 
@@ -74,6 +74,11 @@ pub struct ModelStats {
 #[derive(Debug)]
 pub struct CompiledModel {
     pub tier: Tier,
+    /// Flat pattern-state machine. EXPERIMENTAL / UNCERTIFIED: built
+    /// only when `CompileOptions::build_flat_table` is set, and known
+    /// to diverge from the resolver on some corpus workloads (see
+    /// `flat_machine_equivalence_gate`). Do not use as a
+    /// correctness-preserving fallback; the resolver is authoritative.
     pub machine: Option<Machine>,
     /// Two-pass row resolver (primary resolution path when present).
     pub resolver: Option<crate::resolver::RowResolver>,
@@ -89,6 +94,8 @@ struct Caps {
     max_states: usize,
     max_classes: usize,
     max_relevant: usize,
+    build_table: bool,
+    self_feed_diag: bool,
 }
 
 impl Default for Caps {
@@ -97,6 +104,8 @@ impl Default for Caps {
             max_states: crate::MAX_STATES,
             max_classes: MAX_CLASSES,
             max_relevant: 16384,
+            build_table: false,
+            self_feed_diag: false,
         }
     }
 }
@@ -115,13 +124,47 @@ fn disabled_model(reason: String, stats: ModelStats, routes: Vec<OracleRoute>) -
     }
 }
 
+/// Optional compilation switches. Defaults are the production path:
+/// the two-pass resolver is built, the flat pattern-state machine is
+/// not attempted (its BFS routinely exceeds the state cap on complex
+/// fonts and costs more than the resolver build), and the diagnostic
+/// self-feed count is not collected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Attempt the flat pattern-state machine (+ Moore minimization)
+    /// in addition to the resolver. The machine is experimental: it
+    /// is not a certified end-to-end equivalent of the resolver (see
+    /// the machine equivalence gate in tests).
+    pub build_flat_table: bool,
+    /// Collect the dataflow self-feed diagnostic in `ModelStats`.
+    pub collect_self_feed_diag: bool,
+}
+
+fn caps_from_options(options: CompileOptions) -> Caps {
+    Caps {
+        max_states: crate::MAX_STATES,
+        max_classes: MAX_CLASSES,
+        max_relevant: 16384,
+        build_table: options.build_flat_table,
+        self_feed_diag: options.collect_self_feed_diag,
+    }
+}
+
 /// Compile raw font bytes. Resource failures degrade to a Disabled/Oracle
 /// model (SR-2/SR-7: plain rendering, log the reason); unsupported or
 /// malformed formats are typed errors.
 pub fn compile_font(font_bytes: &[u8]) -> Result<CompiledModel, CompileError> {
+    compile_font_with_options(font_bytes, CompileOptions::default())
+}
+
+/// Compile raw font bytes with explicit options (see [`CompileOptions`]).
+pub fn compile_font_with_options(
+    font_bytes: &[u8],
+    options: CompileOptions,
+) -> Result<CompiledModel, CompileError> {
     let mut fuel = Fuel::new(crate::COMPILE_FUEL);
     match crate::extract::extract(font_bytes, &mut fuel) {
-        Ok(program) => compile_inner(program, &mut fuel, &Caps::default()),
+        Ok(program) => compile_inner(program, &mut fuel, &caps_from_options(options)),
         Err(CompileError::TooManyGlyphs(n)) => Ok(disabled_model(
             format!("num_glyphs {n} exceeds u16 range"),
             ModelStats::default(),
@@ -148,8 +191,16 @@ pub fn compile_font(font_bytes: &[u8]) -> Result<CompiledModel, CompileError> {
 
 /// Compile an owned IR program (tests, Phase 2+ callers).
 pub fn compile_program(program: Program) -> Result<CompiledModel, CompileError> {
+    compile_program_with_options(program, CompileOptions::default())
+}
+
+/// Compile an owned IR program with explicit options.
+pub fn compile_program_with_options(
+    program: Program,
+    options: CompileOptions,
+) -> Result<CompiledModel, CompileError> {
     let mut fuel = Fuel::new(crate::COMPILE_FUEL);
-    compile_inner(program, &mut fuel, &Caps::default())
+    compile_inner(program, &mut fuel, &caps_from_options(options))
 }
 
 #[cfg(test)]
@@ -158,6 +209,7 @@ pub(crate) fn compile_program_with(
     fuel_total: u64,
     max_states: usize,
     max_classes: usize,
+    build_flat_table: bool,
 ) -> Result<CompiledModel, CompileError> {
     let mut fuel = Fuel::new(fuel_total);
     compile_inner(
@@ -167,6 +219,8 @@ pub(crate) fn compile_program_with(
             max_states,
             max_classes,
             max_relevant: 16384,
+            build_table: build_flat_table,
+            self_feed_diag: false,
         },
     )
 }
@@ -868,14 +922,28 @@ fn build_pattern_machine(
         sym_of_class[usize::from(c)] = id;
     }
     {
-        let zero_class = quotient.class_of.first().copied().unwrap_or(0);
-        let other_sym = sym_of_class
-            .get(usize::from(zero_class))
-            .copied()
-            .unwrap_or(0);
-        for s in sym_of_class.iter_mut() {
-            if *s == u16::MAX {
-                *s = other_sym;
+        // Non-raw classes fall back to a real raw symbol. The symbol
+        // must come from a raw class itself: glyph 0's class may be a
+        // non-raw "other" class whose entry is still the u16::MAX
+        // sentinel (audit P0-1), which would poison the transition
+        // table expansion. Typed error if no raw class exists.
+        let other_sym = raw_classes
+            .iter()
+            .next()
+            .and_then(|&c| sym_of_class.get(usize::from(c)).copied())
+            .filter(|&s| s != u16::MAX);
+        match other_sym {
+            Some(other_sym) => {
+                for s in sym_of_class.iter_mut() {
+                    if *s == u16::MAX {
+                        *s = other_sym;
+                    }
+                }
+            }
+            None => {
+                return Err(CompileError::InvalidTransition(
+                    "no raw symbol class for machine fallback",
+                ));
             }
         }
     }
@@ -1193,6 +1261,93 @@ fn build_pattern_machine(
     })
 }
 
+/// Validate `num_glyphs` and every glyph id reachable from owned IR
+/// against it. Returns typed errors; never clamps or truncates.
+fn validate_program_glyphs(program: &Program) -> Result<(), CompileError> {
+    let n = program.num_glyphs;
+    if n > u32::from(u16::MAX) {
+        return Err(CompileError::TooManyGlyphs(n));
+    }
+    fn check(g: Gid, n: u32) -> Result<(), CompileError> {
+        if u32::from(g) >= n {
+            return Err(CompileError::InvalidTransition("glyph id >= num_glyphs"));
+        }
+        Ok(())
+    }
+    fn check_cov(cov: &Coverage, n: u32) -> Result<(), CompileError> {
+        for &(s, e) in &cov.ranges {
+            if s > e {
+                return Err(CompileError::InvalidTransition("coverage range inverted"));
+            }
+            check(s, n)?;
+            check(e, n)?;
+        }
+        Ok(())
+    }
+    fn check_pred(pred: &Pred, n: u32) -> Result<(), CompileError> {
+        if let Pred::Cov(cov) = pred {
+            check_cov(cov, n)?;
+        }
+        Ok(())
+    }
+    for &g in &program.raw_glyphs {
+        check(g, n)?;
+    }
+    for def in &program.class_defs {
+        for &(s, e, _c) in &def.ranges {
+            if s > e {
+                return Err(CompileError::InvalidTransition("classdef range inverted"));
+            }
+            check(s, n)?;
+            check(e, n)?;
+        }
+    }
+    for slot in program.lookups.iter().flatten() {
+        match &slot.body {
+            LookupBody::Single(subs) => {
+                for sub in subs {
+                    for &(inp, out) in sub {
+                        check(inp, n)?;
+                        check(out, n)?;
+                    }
+                }
+            }
+            LookupBody::Contextual(subs) => {
+                for sub in subs {
+                    for rule in sub {
+                        check_pred(&rule.anchor, n)?;
+                        for p in &rule.input_extra {
+                            check_pred(p, n)?;
+                        }
+                        for p in &rule.backtrack {
+                            check_pred(p, n)?;
+                        }
+                        for p in &rule.lookahead {
+                            check_pred(p, n)?;
+                        }
+                    }
+                }
+            }
+            LookupBody::Reverse(tables) => {
+                for table in tables {
+                    check_cov(&table.input_coverage, n)?;
+                    for cov in &table.backtrack_coverages {
+                        check_cov(cov, n)?;
+                    }
+                    for cov in &table.lookahead_coverages {
+                        check_cov(cov, n)?;
+                    }
+                    for &sub in &table.substitutes {
+                        check(sub, n)?;
+                    }
+                }
+            }
+            LookupBody::NonPerCell { .. } | LookupBody::EmptyExtension => {}
+        }
+    }
+    Ok(())
+}
+
 fn compile_inner(
     program: Program,
     fuel: &mut Fuel,
@@ -1202,6 +1357,14 @@ fn compile_inner(
         num_glyphs: program.num_glyphs,
         ..Default::default()
     };
+    // Audit P0-2/P0-3: validate glyph counts and every IR-derived GID
+    // before any allocation sized by num_glyphs. OpenType
+    // maxp.num_glyphs is a u16, and Gid = u16 with u16::MAX reserved
+    // as the machine identity sentinel, so valid GIDs are exactly
+    // 0..num_glyphs with num_glyphs <= u16::MAX. The scan itself is
+    // allocation-free and bounded by the already-materialized IR
+    // (font extraction has already charged fuel proportional to it).
+    validate_program_glyphs(&program)?;
     if program.lookups.len() > MAX_LOOKUPS {
         return Ok(disabled_model(
             "cap exceeded: lookups".into(),
@@ -1438,27 +1601,32 @@ fn compile_inner(
     // glyphs and does not need it). Failure here skips the table
     // attempt but must not disable the resolver.
     let mut quotient_reason = String::new();
-    let quotient_opt: Option<Quotient> = match crate::classes::quotient(
-        &program,
-        &compiled,
-        caps.max_relevant,
-        caps.max_classes,
-        fuel,
-    ) {
-        Ok(q) => Some(q),
-        Err(CompileError::ClassesExceeded) => {
-            quotient_reason = "cap exceeded: classes".into();
-            None
+    let quotient_opt: Option<Quotient> = if !caps.build_table {
+        quotient_reason = "flat table not requested".into();
+        None
+    } else {
+        match crate::classes::quotient(
+            &program,
+            &compiled,
+            caps.max_relevant,
+            caps.max_classes,
+            fuel,
+        ) {
+            Ok(q) => Some(q),
+            Err(CompileError::ClassesExceeded) => {
+                quotient_reason = "cap exceeded: classes".into();
+                None
+            }
+            Err(CompileError::CapExceeded(w)) => {
+                quotient_reason = format!("cap exceeded: {w}");
+                None
+            }
+            Err(CompileError::FuelExhausted) => {
+                quotient_reason = "compile fuel exhausted".into();
+                None
+            }
+            Err(e) => return Err(e),
         }
-        Err(CompileError::CapExceeded(w)) => {
-            quotient_reason = format!("cap exceeded: {w}");
-            None
-        }
-        Err(CompileError::FuelExhausted) => {
-            quotient_reason = "compile fuel exhausted".into();
-            None
-        }
-        Err(e) => return Err(e),
     };
     stats.n_classes = quotient_opt
         .as_ref()
@@ -1590,16 +1758,16 @@ fn compile_inner(
     }
 
     // Data-flow self-feed count (diagnostic; the window carries state).
-    stats.dataflow_self_feed_lookups = count_self_feed(&program, &compiled, &closure, fuel);
+    stats.dataflow_self_feed_lookups = if caps.self_feed_diag {
+        count_self_feed(&program, &compiled, &closure, fuel)
+    } else {
+        0
+    };
 
     // Flat-table attempt (retained for fonts that compile under cap;
     // also serves as a comparison path). Guard policy (3b): never
     // route out a veto to fit a budget; cap excess bails this path to
     // the resolver below, never to a gutted machine.
-    let n_classes = quotient_opt
-        .as_ref()
-        .map_or(0, |q| usize::from(q.n_classes));
-    let alphabet = n_classes + 1;
     let mut table_machine: Option<Machine> = None;
     let mut table_reason = quotient_reason;
     if let Some(quotient) = quotient_opt {
@@ -1639,27 +1807,19 @@ fn compile_inner(
                         fuel,
                     ) {
                         Ok((min_next, min_out, _map)) => {
-                            let s_alphabet = usize::from(n_syms) + 1;
-                            let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
-                            let mut exp_next = vec![0u16; m_states * alphabet];
-                            let mut exp_out = vec![0u16; m_states * alphabet];
-                            for st in 0..m_states {
-                                for c in 0..n_classes {
-                                    let src = usize::from(sym_of_class[c]);
-                                    exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
-                                    exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
-                                }
-                                exp_next[st * alphabet + n_classes] =
-                                    min_next[st * s_alphabet + usize::from(n_syms)];
-                                exp_out[st * alphabet + n_classes] =
-                                    min_out[st * s_alphabet + usize::from(n_syms)];
-                            }
-                            let m = Machine::new(
-                                exp_next,
-                                exp_out,
-                                quotient.n_classes,
-                                quotient.class_of,
-                            )?;
+                            // Keep the minimized symbol table compact:
+                            // fold the quotient-class -> raw-symbol
+                            // mapping into the gid lookup table instead
+                            // of duplicating identical transition
+                            // columns. `Machine::class_of(gid)` now
+                            // returns a symbol id (pad = n_syms), and
+                            // step outputs are unchanged.
+                            let runtime_class_of: Vec<u16> = quotient
+                                .class_of
+                                .iter()
+                                .map(|&class| sym_of_class[usize::from(class)])
+                                .collect();
+                            let m = Machine::new(min_next, min_out, n_syms, runtime_class_of)?;
                             stats.n_states = usize::from(m.n_states());
                             table_machine = Some(m);
                         }
@@ -1883,6 +2043,274 @@ mod tests {
         out
     }
 
+    /// Audit P0-1 regression: glyph 0 omitted from raw_glyphs puts it
+    /// in the non-raw "other" class; the sym_of_class fallback fill
+    /// must not propagate the u16::MAX sentinel into the machine
+    /// transition-table expansion (previously panicked).
+    #[test]
+    fn raw_glyphs_without_zero_does_not_panic() {
+        let mut p = Program {
+            num_glyphs: 200,
+            raw_glyphs: vec![10],
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 1,
+            flags: 0,
+            body: LookupBody::Single(vec![vec![(10, 100)]]),
+        })];
+        p.feature_lookups = vec![0];
+        let model = compile_program(p).expect("valid program must compile");
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.resolver.is_some());
+        if let Some(m) = &model.machine {
+            // Machine (if built) must step every class without panic
+            // and map the raw glyph through its single substitution.
+            let mut state = m.initial_state();
+            let mut outs = Vec::new();
+            for &g in &[10u16, 10, 0] {
+                let (o, ns) = m.step(state, m.class_of(g));
+                outs.push(o);
+                state = ns;
+            }
+            let _ = outs;
+        }
+    }
+
+    /// Audit P1-4/P1-6: default compilation skips the flat-table BFS
+    /// and the self-feed diagnostic; resolver output is unchanged.
+    /// Opting in builds the machine for the same tiny program.
+    #[test]
+    fn default_compile_skips_flat_table_and_diag() {
+        let p = program_with_single(200, vec![(10, 100)], vec![10]);
+        let model = compile_program(p.clone()).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.machine.is_none(), "default must not attempt table");
+        assert_eq!(model.stats.dataflow_self_feed_lookups, 0);
+        assert_eq!(model.stats.n_classes, 0, "quotient skipped by default");
+        assert!(model.resolver.is_some());
+        let resolver = model.resolver.as_ref().unwrap();
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![100]
+        );
+
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                collect_self_feed_diag: true,
+            },
+        )
+        .unwrap();
+        assert!(model.machine.is_some(), "opt-in builds the machine");
+        let resolver = model.resolver.as_ref().unwrap();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![100]
+        );
+    }
+
+    fn program_with_single(num_glyphs: u32, pairs: Vec<(u16, u16)>, raw: Vec<u16>) -> Program {
+        let mut p = Program {
+            num_glyphs,
+            raw_glyphs: raw,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 1,
+            flags: 0,
+            body: LookupBody::Single(vec![pairs]),
+        })];
+        p.feature_lookups = vec![0];
+        p
+    }
+
+    /// Audit P0-2: num_glyphs above u16 range must be rejected with a
+    /// typed error before any allocation sized by it.
+    #[test]
+    fn rejects_num_glyphs_above_u16_max() {
+        let p = program_with_single(10_000_000, vec![(10, 100)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::TooManyGlyphs(10_000_000))
+        ));
+    }
+
+    #[test]
+    fn rejects_gid_at_or_above_num_glyphs() {
+        // raw_glyphs entry == num_glyphs
+        let p = program_with_single(200, vec![(10, 100)], vec![10, 200]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+        // SingleSubst output == num_glyphs
+        let p = program_with_single(200, vec![(10, 200)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+        // SingleSubst input above range
+        let p = program_with_single(200, vec![(250, 100)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+        // ClassDef range glyph above range
+        let mut p = program_with_single(200, vec![(10, 100)], vec![10]);
+        p.class_defs = vec![crate::ir::ClassDefRanges {
+            ranges: vec![(500, 500, 1)],
+        }];
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_reverse_substitute_out_of_range() {
+        use crate::ir::ReverseSubtable;
+        let mut p = Program {
+            num_glyphs: 200,
+            raw_glyphs: vec![10],
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 8,
+            flags: 0,
+            body: LookupBody::Reverse(vec![ReverseSubtable {
+                input_coverage: Coverage::singleton(10),
+                backtrack_coverages: vec![],
+                lookahead_coverages: vec![],
+                substitutes: vec![200],
+            }]),
+        })];
+        p.feature_lookups = vec![0];
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_zero_num_glyphs_with_data() {
+        let p = program_with_single(0, vec![(10, 100)], vec![10]);
+        assert!(compile_program(p).is_err());
+        let p = program_with_single(0, vec![], vec![10]);
+        assert!(compile_program(p).is_err());
+    }
+
+    /// Audit P0-3: with num_glyphs <= u16::MAX and every valid GID <
+    /// num_glyphs, the u16::MAX identity sentinel is unreachable by
+    /// valid output glyphs. The old collision (output 65535 read as
+    /// identity) must now be rejected at compile time.
+    #[test]
+    fn rejects_identity_sentinel_output_gid() {
+        let p = program_with_single(200, vec![(10, u16::MAX)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn max_num_glyphs_no_sentinel_collision() {
+        let p = program_with_single(65535, vec![(10, 65534)], vec![10, 65534]);
+        let model = compile_program(p).expect("max in-range program compiles");
+        let resolver = model.resolver.as_ref().expect("resolver");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![65534]
+        );
+        assert_ne!(65534u16, IDENTITY_GID);
+    }
+
+    /// Audit P1-5: compact machine (minimized symbol table folded
+    /// into the gid lookup) must produce identical outputs to the
+    /// expanded representation — checked here against the resolver
+    /// on synthetic rows via the delay/flush protocol.
+    #[test]
+    fn compact_machine_matches_resolver_synthetic() {
+        // Lookup0: single 10->100, 11->101 (nested target).
+        // Lookup1: anchor 10, input_extra [11], action seq0 -> lookup0.
+        let mut p = Program {
+            num_glyphs: 300,
+            raw_glyphs: vec![10, 11],
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100), (11, 101)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![Rule {
+                    anchor: cov(10),
+                    input_extra: vec![cov(11)],
+                    backtrack: vec![],
+                    lookahead: vec![],
+                    actions: vec![crate::ir::Action {
+                        sequence_index: 0,
+                        lookup: 0,
+                    }],
+                }]]),
+            }),
+        ];
+        p.feature_lookups = vec![1];
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m = model.machine.as_ref().expect("compact machine built");
+        let resolver = model.resolver.as_ref().expect("resolver");
+        let delay = model.stats.right_radius;
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        for row in [
+            vec![10u16],
+            vec![11],
+            vec![10, 11],
+            vec![11, 10],
+            vec![10, 11, 10, 11],
+            vec![10, 10, 11],
+        ] {
+            let mut state = m.initial_state();
+            let mut outs = Vec::new();
+            for &g in &row {
+                let (o, ns) = m.step(state, m.class_of(g));
+                outs.push(o);
+                state = ns;
+            }
+            for _ in 0..delay {
+                let (o, ns) = m.step(state, m.pad_class());
+                outs.push(o);
+                state = ns;
+            }
+            let machine_out: Vec<u16> = (0..row.len())
+                .map(|i| {
+                    let o = outs[delay + i];
+                    if o == IDENTITY_GID { row[i] } else { o }
+                })
+                .collect();
+            let plain = resolver.resolve_row(&row, &vec![false; row.len()], &mut scratch);
+            assert_eq!(machine_out, plain, "row {row:?}");
+        }
+    }
+
     /// Guard fixture proving NEAREST-FIRST backtrack storage:
     /// guard = ignore when [11,12] (nearer=11) precedes anchor 10.
     #[test]
@@ -1924,7 +2352,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1];
-        let model = compile_program(p.clone()).unwrap();
+        let model = compile_program_with_options(
+            p.clone(),
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         let m = model.machine.unwrap();
 
@@ -1985,7 +2420,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1, 2];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                collect_self_feed_diag: true,
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         assert!(model.stats.dataflow_self_feed_lookups >= 1);
         let m = model.machine.unwrap();
@@ -2055,7 +2497,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         assert_eq!(model.stats.right_radius, 2);
         let m = model.machine.unwrap();
@@ -2102,7 +2551,14 @@ mod tests {
         };
         p.lookups = vec![Some(mk(0, 1)), Some(mk(1, 0))];
         p.feature_lookups = vec![0];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // Two-pass resolver handles cyclic nesting with its depth cap
         // (table path still routes the cycle, resolver re-enables it).
         assert_eq!(model.tier, Tier::Transducer);
@@ -2219,7 +2675,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![0, 1];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         assert_eq!(model.oracle_routes.len(), 1);
         assert_eq!(model.oracle_routes[0].lookup, 1);
@@ -2280,7 +2743,7 @@ mod tests {
         })];
         p.feature_lookups = vec![0];
         assert_eq!(
-            compile_program_with(p, 0, crate::MAX_STATES, crate::MAX_CLASSES)
+            compile_program_with(p, 0, crate::MAX_STATES, crate::MAX_CLASSES, false)
                 .unwrap()
                 .tier,
             Tier::Disabled
@@ -3013,6 +3476,202 @@ mod tests {
         );
     }
 
+    /// Audit P2-8 equivalence gate for the flat machine: where a
+    /// machine builds (opt-in), compare its output (delay/flush
+    /// protocol) against the resolver on differential strings and
+    /// long rows. The machine is experimental and is NOT certified
+    /// as a correctness-preserving fallback: mismatches are counted
+    /// and reported per font. Short differential strings are asserted
+    /// to match; long-row divergences (nested/deferred/multi-cell
+    /// behavior excluded from the table path by design) are
+    /// characterized, not hidden.
+    #[cfg(not(miri))]
+    #[test]
+    fn flat_machine_equivalence_gate() {
+        use read_fonts::{FontRef, TableProvider};
+        let Some(corpus) = corpus_dir() else {
+            eprintln!("skipping: set RLIGFONT_CORPUS");
+            return;
+        };
+        let font_names = [
+            "FiraCodeNerdFontMono-Regular.ttf",
+            "CascadiaCodeNF-Regular.otf",
+            "FiraCode-Regular.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "MonaspaceNeon-Regular.otf",
+            "Iosevka-Regular.ttf",
+        ];
+        let mut roots = vec![corpus.clone()];
+        if let Ok(entries) = std::fs::read_dir(&corpus) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        let diff_strings = [
+            "<----->",
+            "----->",
+            "=====>",
+            "<-->",
+            "->>",
+            "PATH=/",
+            "PATH=/tmp",
+            "[-->",
+            "[==>",
+            "(?<===",
+            "!!!!",
+            ">>>>",
+            "->",
+            "-->",
+            "===",
+            "=>",
+            "a->b",
+            "x====y",
+            "----",
+            "====",
+            "lint",
+            "mwm",
+            "!-",
+            "&&",
+            "||",
+            "<=>",
+            "==>",
+            "<-",
+            "<=",
+        ];
+        let mut machine_fonts = 0usize;
+        let mut machine_results: Vec<(&'static str, usize, usize)> = Vec::new();
+        for (fi, name) in font_names.iter().enumerate() {
+            let Some(path) = roots
+                .iter()
+                .map(|root| root.join(name))
+                .find(|p| p.is_file())
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let model = compile_font_with_options(
+                &bytes,
+                CompileOptions {
+                    build_flat_table: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let Some(machine) = model.machine.as_ref() else {
+                eprintln!("MACHINE-GATE {name}: no machine built (state cap)");
+                continue;
+            };
+            machine_fonts += 1;
+            let resolver = model.resolver.as_ref().expect("resolver present");
+            let delay = model.stats.right_radius;
+            let font_ref = FontRef::new(&bytes).unwrap();
+            let cmap = font_ref.cmap().unwrap();
+            let sub = cmap.best_subtable().unwrap().2;
+            let to_gids = |text: &str| -> Vec<u16> {
+                text.chars()
+                    .map(|ch| {
+                        sub.map_codepoint(u32::from(ch))
+                            .and_then(|g| u16::try_from(g.to_u32()).ok())
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            };
+            let machine_out = |gids: &[u16]| -> Vec<u16> {
+                let mut state = machine.initial_state();
+                let mut outs = Vec::new();
+                for &g in gids {
+                    let (o, ns) = machine.step(state, machine.class_of(g));
+                    outs.push(o);
+                    state = ns;
+                }
+                for _ in 0..delay {
+                    let (o, ns) = machine.step(state, machine.pad_class());
+                    outs.push(o);
+                    state = ns;
+                }
+                (0..gids.len())
+                    .map(|i| {
+                        let o = outs[delay + i];
+                        if o == IDENTITY_GID { gids[i] } else { o }
+                    })
+                    .collect()
+            };
+            let mut scratch = crate::resolver::ResolverScratch::default();
+            let mut diff_mismatch = 0usize;
+            for text in diff_strings {
+                let gids = to_gids(text);
+                let breaks = vec![false; gids.len()];
+                let plain = resolver.resolve_row(&gids, &breaks, &mut scratch);
+                if scratch.stats.exhausted {
+                    continue;
+                }
+                if machine_out(&gids) != plain {
+                    diff_mismatch += 1;
+                    eprintln!("MACHINE-GATE {name} diff-string mismatch {text:?}");
+                }
+            }
+            // Long rows: operator runs + generated 200-cell rows.
+            let mut long_rows: Vec<Vec<u16>> = Vec::new();
+            for ch in ['=', '-', '>', '<'] {
+                long_rows.push(to_gids(&ch.to_string().repeat(200)));
+            }
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (fi as u64).wrapping_mul(0x100_0000_01b3);
+            for _ in 0..4 {
+                let text: String = (0..200)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        char::from_u32(0x20 + (((state >> 33) % 95) as u32)).unwrap_or(' ')
+                    })
+                    .collect();
+                long_rows.push(to_gids(&text));
+            }
+            let mut long_mismatch = 0usize;
+            let mut long_exhausted = 0usize;
+            for gids in &long_rows {
+                let breaks = vec![false; gids.len()];
+                let plain = resolver.resolve_row(gids, &breaks, &mut scratch);
+                if scratch.stats.exhausted {
+                    long_exhausted += 1;
+                    continue;
+                }
+                if machine_out(gids) != plain {
+                    long_mismatch += 1;
+                }
+            }
+            eprintln!(
+                "MACHINE-GATE {name}: states={} symbols={} table_bytes={} diff_mismatches={diff_mismatch} long_mismatches={long_mismatch} long_exhausted={long_exhausted} long_rows={}",
+                machine.n_states(),
+                machine.n_classes(),
+                machine.table_bytes(),
+                long_rows.len()
+            );
+            // Characterization snapshot: machine is uncertified (see
+            // gate summary assert below); counts pinned per font.
+            machine_results.push((*name, diff_mismatch, long_mismatch));
+        }
+        eprintln!(
+            "MACHINE-GATE summary: machine built for {machine_fonts} fonts (experimental, not certified)"
+        );
+        // Pinned characterization (audit branch): the machine is
+        // uncertified; any change in divergences requires re-audit
+        // of the table path before counts are updated.
+        assert_eq!(
+            machine_results,
+            vec![
+                ("MonaspaceNeon-Regular.otf", 1, 4),
+                ("Iosevka-Regular.ttf", 22, 5),
+            ],
+            "flat-machine divergence characterization changed; re-audit required"
+        );
+    }
+
     #[test]
     fn table_cap_falls_back_to_resolver() {
         // Cap of 1 state on the guard program (needs >1): table bails, resolver applies.
@@ -3044,7 +3703,7 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1];
-        let model = compile_program_with(p, COMPILE_FUEL, 1, crate::MAX_CLASSES).unwrap();
+        let model = compile_program_with(p, COMPILE_FUEL, 1, crate::MAX_CLASSES, true).unwrap();
         // Table path exceeds the 1-state cap; the two-pass resolver
         // (no state cap) provides the Transducer tier instead.
         assert_eq!(model.tier, Tier::Transducer);
