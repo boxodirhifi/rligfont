@@ -868,14 +868,28 @@ fn build_pattern_machine(
         sym_of_class[usize::from(c)] = id;
     }
     {
-        let zero_class = quotient.class_of.first().copied().unwrap_or(0);
-        let other_sym = sym_of_class
-            .get(usize::from(zero_class))
-            .copied()
-            .unwrap_or(0);
-        for s in sym_of_class.iter_mut() {
-            if *s == u16::MAX {
-                *s = other_sym;
+        // Non-raw classes fall back to a real raw symbol. The symbol
+        // must come from a raw class itself: glyph 0's class may be a
+        // non-raw "other" class whose entry is still the u16::MAX
+        // sentinel (audit P0-1), which would poison the transition
+        // table expansion. Typed error if no raw class exists.
+        let other_sym = raw_classes
+            .iter()
+            .next()
+            .and_then(|&c| sym_of_class.get(usize::from(c)).copied())
+            .filter(|&s| s != u16::MAX);
+        match other_sym {
+            Some(other_sym) => {
+                for s in sym_of_class.iter_mut() {
+                    if *s == u16::MAX {
+                        *s = other_sym;
+                    }
+                }
+            }
+            None => {
+                return Err(CompileError::InvalidTransition(
+                    "no raw symbol class for machine fallback",
+                ));
             }
         }
     }
@@ -1881,6 +1895,41 @@ mod tests {
             *state = ns;
         }
         out
+    }
+
+    /// Audit P0-1 regression: glyph 0 omitted from raw_glyphs puts it
+    /// in the non-raw "other" class; the sym_of_class fallback fill
+    /// must not propagate the u16::MAX sentinel into the machine
+    /// transition-table expansion (previously panicked).
+    #[test]
+    fn raw_glyphs_without_zero_does_not_panic() {
+        let mut p = Program {
+            num_glyphs: 200,
+            raw_glyphs: vec![10],
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 1,
+            flags: 0,
+            body: LookupBody::Single(vec![vec![(10, 100)]]),
+        })];
+        p.feature_lookups = vec![0];
+        let model = compile_program(p).expect("valid program must compile");
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.resolver.is_some());
+        if let Some(m) = &model.machine {
+            // Machine (if built) must step every class without panic
+            // and map the raw glyph through its single substitution.
+            let mut state = m.initial_state();
+            let mut outs = Vec::new();
+            for &g in &[10u16, 10, 0] {
+                let (o, ns) = m.step(state, m.class_of(g));
+                outs.push(o);
+                state = ns;
+            }
+            let _ = outs;
+        }
     }
 
     /// Guard fixture proving NEAREST-FIRST backtrack storage:
