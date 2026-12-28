@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::classes::Quotient;
-use crate::ir::{Gid, LookupBody, Pred, Program, Rule, apply_single};
+use crate::ir::{Coverage, Gid, LookupBody, Pred, Program, Rule, apply_single};
 use crate::machine::{IDENTITY_GID, Machine};
 use crate::{CompileError, Fuel, MAX_CLASSES, MAX_CLOSURE, MAX_CONTEXT, MAX_LOOKUPS, Tier};
 
@@ -1207,6 +1207,93 @@ fn build_pattern_machine(
     })
 }
 
+/// Validate `num_glyphs` and every glyph id reachable from owned IR
+/// against it. Returns typed errors; never clamps or truncates.
+fn validate_program_glyphs(program: &Program) -> Result<(), CompileError> {
+    let n = program.num_glyphs;
+    if n > u32::from(u16::MAX) {
+        return Err(CompileError::TooManyGlyphs(n));
+    }
+    fn check(g: Gid, n: u32) -> Result<(), CompileError> {
+        if u32::from(g) >= n {
+            return Err(CompileError::InvalidTransition("glyph id >= num_glyphs"));
+        }
+        Ok(())
+    }
+    fn check_cov(cov: &Coverage, n: u32) -> Result<(), CompileError> {
+        for &(s, e) in &cov.ranges {
+            if s > e {
+                return Err(CompileError::InvalidTransition("coverage range inverted"));
+            }
+            check(s, n)?;
+            check(e, n)?;
+        }
+        Ok(())
+    }
+    fn check_pred(pred: &Pred, n: u32) -> Result<(), CompileError> {
+        if let Pred::Cov(cov) = pred {
+            check_cov(cov, n)?;
+        }
+        Ok(())
+    }
+    for &g in &program.raw_glyphs {
+        check(g, n)?;
+    }
+    for def in &program.class_defs {
+        for &(s, e, _c) in &def.ranges {
+            if s > e {
+                return Err(CompileError::InvalidTransition("classdef range inverted"));
+            }
+            check(s, n)?;
+            check(e, n)?;
+        }
+    }
+    for slot in program.lookups.iter().flatten() {
+        match &slot.body {
+            LookupBody::Single(subs) => {
+                for sub in subs {
+                    for &(inp, out) in sub {
+                        check(inp, n)?;
+                        check(out, n)?;
+                    }
+                }
+            }
+            LookupBody::Contextual(subs) => {
+                for sub in subs {
+                    for rule in sub {
+                        check_pred(&rule.anchor, n)?;
+                        for p in &rule.input_extra {
+                            check_pred(p, n)?;
+                        }
+                        for p in &rule.backtrack {
+                            check_pred(p, n)?;
+                        }
+                        for p in &rule.lookahead {
+                            check_pred(p, n)?;
+                        }
+                    }
+                }
+            }
+            LookupBody::Reverse(tables) => {
+                for table in tables {
+                    check_cov(&table.input_coverage, n)?;
+                    for cov in &table.backtrack_coverages {
+                        check_cov(cov, n)?;
+                    }
+                    for cov in &table.lookahead_coverages {
+                        check_cov(cov, n)?;
+                    }
+                    for &sub in &table.substitutes {
+                        check(sub, n)?;
+                    }
+                }
+            }
+            LookupBody::NonPerCell { .. } | LookupBody::EmptyExtension => {}
+        }
+    }
+    Ok(())
+}
+
 fn compile_inner(
     program: Program,
     fuel: &mut Fuel,
@@ -1216,6 +1303,14 @@ fn compile_inner(
         num_glyphs: program.num_glyphs,
         ..Default::default()
     };
+    // Audit P0-2/P0-3: validate glyph counts and every IR-derived GID
+    // before any allocation sized by num_glyphs. OpenType
+    // maxp.num_glyphs is a u16, and Gid = u16 with u16::MAX reserved
+    // as the machine identity sentinel, so valid GIDs are exactly
+    // 0..num_glyphs with num_glyphs <= u16::MAX. The scan itself is
+    // allocation-free and bounded by the already-materialized IR
+    // (font extraction has already charged fuel proportional to it).
+    validate_program_glyphs(&program)?;
     if program.lookups.len() > MAX_LOOKUPS {
         return Ok(disabled_model(
             "cap exceeded: lookups".into(),
@@ -1930,6 +2025,124 @@ mod tests {
             }
             let _ = outs;
         }
+    }
+
+    fn program_with_single(num_glyphs: u32, pairs: Vec<(u16, u16)>, raw: Vec<u16>) -> Program {
+        let mut p = Program {
+            num_glyphs,
+            raw_glyphs: raw,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 1,
+            flags: 0,
+            body: LookupBody::Single(vec![pairs]),
+        })];
+        p.feature_lookups = vec![0];
+        p
+    }
+
+    /// Audit P0-2: num_glyphs above u16 range must be rejected with a
+    /// typed error before any allocation sized by it.
+    #[test]
+    fn rejects_num_glyphs_above_u16_max() {
+        let p = program_with_single(10_000_000, vec![(10, 100)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::TooManyGlyphs(10_000_000))
+        ));
+    }
+
+    #[test]
+    fn rejects_gid_at_or_above_num_glyphs() {
+        // raw_glyphs entry == num_glyphs
+        let p = program_with_single(200, vec![(10, 100)], vec![10, 200]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+        // SingleSubst output == num_glyphs
+        let p = program_with_single(200, vec![(10, 200)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+        // SingleSubst input above range
+        let p = program_with_single(200, vec![(250, 100)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+        // ClassDef range glyph above range
+        let mut p = program_with_single(200, vec![(10, 100)], vec![10]);
+        p.class_defs = vec![crate::ir::ClassDefRanges {
+            ranges: vec![(500, 500, 1)],
+        }];
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_reverse_substitute_out_of_range() {
+        use crate::ir::ReverseSubtable;
+        let mut p = Program {
+            num_glyphs: 200,
+            raw_glyphs: vec![10],
+            ..Default::default()
+        };
+        p.lookups = vec![Some(Lookup {
+            index: 0,
+            raw_type: 8,
+            flags: 0,
+            body: LookupBody::Reverse(vec![ReverseSubtable {
+                input_coverage: Coverage::singleton(10),
+                backtrack_coverages: vec![],
+                lookahead_coverages: vec![],
+                substitutes: vec![200],
+            }]),
+        })];
+        p.feature_lookups = vec![0];
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_zero_num_glyphs_with_data() {
+        let p = program_with_single(0, vec![(10, 100)], vec![10]);
+        assert!(compile_program(p).is_err());
+        let p = program_with_single(0, vec![], vec![10]);
+        assert!(compile_program(p).is_err());
+    }
+
+    /// Audit P0-3: with num_glyphs <= u16::MAX and every valid GID <
+    /// num_glyphs, the u16::MAX identity sentinel is unreachable by
+    /// valid output glyphs. The old collision (output 65535 read as
+    /// identity) must now be rejected at compile time.
+    #[test]
+    fn rejects_identity_sentinel_output_gid() {
+        let p = program_with_single(200, vec![(10, u16::MAX)], vec![10]);
+        assert!(matches!(
+            compile_program(p),
+            Err(CompileError::InvalidTransition(_))
+        ));
+    }
+
+    #[test]
+    fn max_num_glyphs_no_sentinel_collision() {
+        let p = program_with_single(65535, vec![(10, 65534)], vec![10, 65534]);
+        let model = compile_program(p).expect("max in-range program compiles");
+        let resolver = model.resolver.as_ref().expect("resolver");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![65534]
+        );
+        assert_ne!(65534u16, IDENTITY_GID);
     }
 
     /// Guard fixture proving NEAREST-FIRST backtrack storage:
