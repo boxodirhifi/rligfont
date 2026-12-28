@@ -89,6 +89,8 @@ struct Caps {
     max_states: usize,
     max_classes: usize,
     max_relevant: usize,
+    build_table: bool,
+    self_feed_diag: bool,
 }
 
 impl Default for Caps {
@@ -97,6 +99,8 @@ impl Default for Caps {
             max_states: crate::MAX_STATES,
             max_classes: MAX_CLASSES,
             max_relevant: 16384,
+            build_table: false,
+            self_feed_diag: false,
         }
     }
 }
@@ -115,13 +119,47 @@ fn disabled_model(reason: String, stats: ModelStats, routes: Vec<OracleRoute>) -
     }
 }
 
+/// Optional compilation switches. Defaults are the production path:
+/// the two-pass resolver is built, the flat pattern-state machine is
+/// not attempted (its BFS routinely exceeds the state cap on complex
+/// fonts and costs more than the resolver build), and the diagnostic
+/// self-feed count is not collected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Attempt the flat pattern-state machine (+ Moore minimization)
+    /// in addition to the resolver. The machine is experimental: it
+    /// is not a certified end-to-end equivalent of the resolver (see
+    /// the machine equivalence gate in tests).
+    pub build_flat_table: bool,
+    /// Collect the dataflow self-feed diagnostic in `ModelStats`.
+    pub collect_self_feed_diag: bool,
+}
+
+fn caps_from_options(options: CompileOptions) -> Caps {
+    Caps {
+        max_states: crate::MAX_STATES,
+        max_classes: MAX_CLASSES,
+        max_relevant: 16384,
+        build_table: options.build_flat_table,
+        self_feed_diag: options.collect_self_feed_diag,
+    }
+}
+
 /// Compile raw font bytes. Resource failures degrade to a Disabled/Oracle
 /// model (SR-2/SR-7: plain rendering, log the reason); unsupported or
 /// malformed formats are typed errors.
 pub fn compile_font(font_bytes: &[u8]) -> Result<CompiledModel, CompileError> {
+    compile_font_with_options(font_bytes, CompileOptions::default())
+}
+
+/// Compile raw font bytes with explicit options (see [`CompileOptions`]).
+pub fn compile_font_with_options(
+    font_bytes: &[u8],
+    options: CompileOptions,
+) -> Result<CompiledModel, CompileError> {
     let mut fuel = Fuel::new(crate::COMPILE_FUEL);
     match crate::extract::extract(font_bytes, &mut fuel) {
-        Ok(program) => compile_inner(program, &mut fuel, &Caps::default()),
+        Ok(program) => compile_inner(program, &mut fuel, &caps_from_options(options)),
         Err(CompileError::TooManyGlyphs(n)) => Ok(disabled_model(
             format!("num_glyphs {n} exceeds u16 range"),
             ModelStats::default(),
@@ -148,8 +186,16 @@ pub fn compile_font(font_bytes: &[u8]) -> Result<CompiledModel, CompileError> {
 
 /// Compile an owned IR program (tests, Phase 2+ callers).
 pub fn compile_program(program: Program) -> Result<CompiledModel, CompileError> {
+    compile_program_with_options(program, CompileOptions::default())
+}
+
+/// Compile an owned IR program with explicit options.
+pub fn compile_program_with_options(
+    program: Program,
+    options: CompileOptions,
+) -> Result<CompiledModel, CompileError> {
     let mut fuel = Fuel::new(crate::COMPILE_FUEL);
-    compile_inner(program, &mut fuel, &Caps::default())
+    compile_inner(program, &mut fuel, &caps_from_options(options))
 }
 
 #[cfg(test)]
@@ -158,6 +204,7 @@ pub(crate) fn compile_program_with(
     fuel_total: u64,
     max_states: usize,
     max_classes: usize,
+    build_flat_table: bool,
 ) -> Result<CompiledModel, CompileError> {
     let mut fuel = Fuel::new(fuel_total);
     compile_inner(
@@ -167,6 +214,8 @@ pub(crate) fn compile_program_with(
             max_states,
             max_classes,
             max_relevant: 16384,
+            build_table: build_flat_table,
+            self_feed_diag: false,
         },
     )
 }
@@ -1547,27 +1596,32 @@ fn compile_inner(
     // glyphs and does not need it). Failure here skips the table
     // attempt but must not disable the resolver.
     let mut quotient_reason = String::new();
-    let quotient_opt: Option<Quotient> = match crate::classes::quotient(
-        &program,
-        &compiled,
-        caps.max_relevant,
-        caps.max_classes,
-        fuel,
-    ) {
-        Ok(q) => Some(q),
-        Err(CompileError::ClassesExceeded) => {
-            quotient_reason = "cap exceeded: classes".into();
-            None
+    let quotient_opt: Option<Quotient> = if !caps.build_table {
+        quotient_reason = "flat table not requested".into();
+        None
+    } else {
+        match crate::classes::quotient(
+            &program,
+            &compiled,
+            caps.max_relevant,
+            caps.max_classes,
+            fuel,
+        ) {
+            Ok(q) => Some(q),
+            Err(CompileError::ClassesExceeded) => {
+                quotient_reason = "cap exceeded: classes".into();
+                None
+            }
+            Err(CompileError::CapExceeded(w)) => {
+                quotient_reason = format!("cap exceeded: {w}");
+                None
+            }
+            Err(CompileError::FuelExhausted) => {
+                quotient_reason = "compile fuel exhausted".into();
+                None
+            }
+            Err(e) => return Err(e),
         }
-        Err(CompileError::CapExceeded(w)) => {
-            quotient_reason = format!("cap exceeded: {w}");
-            None
-        }
-        Err(CompileError::FuelExhausted) => {
-            quotient_reason = "compile fuel exhausted".into();
-            None
-        }
-        Err(e) => return Err(e),
     };
     stats.n_classes = quotient_opt
         .as_ref()
@@ -1699,7 +1753,11 @@ fn compile_inner(
     }
 
     // Data-flow self-feed count (diagnostic; the window carries state).
-    stats.dataflow_self_feed_lookups = count_self_feed(&program, &compiled, &closure, fuel);
+    stats.dataflow_self_feed_lookups = if caps.self_feed_diag {
+        count_self_feed(&program, &compiled, &closure, fuel)
+    } else {
+        0
+    };
 
     // Flat-table attempt (retained for fonts that compile under cap;
     // also serves as a comparison path). Guard policy (3b): never
@@ -2027,6 +2085,41 @@ mod tests {
         }
     }
 
+    /// Audit P1-4/P1-6: default compilation skips the flat-table BFS
+    /// and the self-feed diagnostic; resolver output is unchanged.
+    /// Opting in builds the machine for the same tiny program.
+    #[test]
+    fn default_compile_skips_flat_table_and_diag() {
+        let p = program_with_single(200, vec![(10, 100)], vec![10]);
+        let model = compile_program(p.clone()).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.machine.is_none(), "default must not attempt table");
+        assert_eq!(model.stats.dataflow_self_feed_lookups, 0);
+        assert_eq!(model.stats.n_classes, 0, "quotient skipped by default");
+        assert!(model.resolver.is_some());
+        let resolver = model.resolver.as_ref().unwrap();
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![100]
+        );
+
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                collect_self_feed_diag: true,
+            },
+        )
+        .unwrap();
+        assert!(model.machine.is_some(), "opt-in builds the machine");
+        let resolver = model.resolver.as_ref().unwrap();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![100]
+        );
+    }
+
     fn program_with_single(num_glyphs: u32, pairs: Vec<(u16, u16)>, raw: Vec<u16>) -> Program {
         let mut p = Program {
             num_glyphs,
@@ -2186,7 +2279,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1];
-        let model = compile_program(p.clone()).unwrap();
+        let model = compile_program_with_options(
+            p.clone(),
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         let m = model.machine.unwrap();
 
@@ -2247,7 +2347,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1, 2];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                collect_self_feed_diag: true,
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         assert!(model.stats.dataflow_self_feed_lookups >= 1);
         let m = model.machine.unwrap();
@@ -2317,7 +2424,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         assert_eq!(model.stats.right_radius, 2);
         let m = model.machine.unwrap();
@@ -2364,7 +2478,14 @@ mod tests {
         };
         p.lookups = vec![Some(mk(0, 1)), Some(mk(1, 0))];
         p.feature_lookups = vec![0];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         // Two-pass resolver handles cyclic nesting with its depth cap
         // (table path still routes the cycle, resolver re-enables it).
         assert_eq!(model.tier, Tier::Transducer);
@@ -2481,7 +2602,14 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![0, 1];
-        let model = compile_program(p).unwrap();
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         assert_eq!(model.oracle_routes.len(), 1);
         assert_eq!(model.oracle_routes[0].lookup, 1);
@@ -2542,7 +2670,7 @@ mod tests {
         })];
         p.feature_lookups = vec![0];
         assert_eq!(
-            compile_program_with(p, 0, crate::MAX_STATES, crate::MAX_CLASSES)
+            compile_program_with(p, 0, crate::MAX_STATES, crate::MAX_CLASSES, false)
                 .unwrap()
                 .tier,
             Tier::Disabled
@@ -3306,7 +3434,7 @@ mod tests {
             }),
         ];
         p.feature_lookups = vec![1];
-        let model = compile_program_with(p, COMPILE_FUEL, 1, crate::MAX_CLASSES).unwrap();
+        let model = compile_program_with(p, COMPILE_FUEL, 1, crate::MAX_CLASSES, true).unwrap();
         // Table path exceeds the 1-state cap; the two-pass resolver
         // (no state cap) provides the Transducer tier instead.
         assert_eq!(model.tier, Tier::Transducer);

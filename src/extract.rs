@@ -716,7 +716,7 @@ fn _gid_shim(g: GlyphId) -> Result<Gid, CompileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Tier, compile_font};
+    use crate::{Tier, compile_font, compile_font_with_options};
 
     // ---- minimal synthetic font builder (crafted fixtures, Phase 1) ----
     fn w16(v: u16) -> Vec<u8> {
@@ -1252,7 +1252,14 @@ mod tests {
             &[0],
             false,
         );
-        let model = compile_font(&bytes).unwrap();
+        let model = compile_font_with_options(
+            &bytes,
+            crate::CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         let m = model.machine.unwrap();
         let (o, _) = m.step(m.initial_state(), m.class_of(10));
@@ -1613,7 +1620,14 @@ mod tests {
             &[0],
             false,
         );
-        let model = compile_font(&bytes).unwrap();
+        let model = compile_font_with_options(
+            &bytes,
+            crate::CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(model.tier, Tier::Transducer);
         let m = model.machine.unwrap();
         let (o, _) = m.step(m.initial_state(), m.class_of(11));

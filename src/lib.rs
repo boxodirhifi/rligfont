@@ -23,7 +23,10 @@ pub mod resolver;
 #[cfg(test)]
 pub(crate) mod resolver_old;
 
-pub use compile::{CompiledModel, ModelStats, OracleRoute, compile_font, compile_program};
+pub use compile::{
+    CompileOptions, CompiledModel, ModelStats, OracleRoute, compile_font,
+    compile_font_with_options, compile_program, compile_program_with_options,
+};
 pub use machine::Machine;
 pub use resolver::{ResolveStats, ResolverScratch, RowResolver};
 
