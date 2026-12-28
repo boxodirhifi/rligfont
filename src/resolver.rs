@@ -81,8 +81,15 @@ pub struct ResolverScratch {
     cur: Vec<Gid>,
     /// Break-segment start per position for the current row.
     seg_starts: Vec<usize>,
-    /// Candidate anchor positions for the current stage.
+    /// Candidate anchor positions for the current stage (scan path).
     cand_positions: Vec<usize>,
+    /// Per-stage candidate positions maintained by the glyph index
+    /// (index path), sized to the plan count on first use.
+    stage_cand: Vec<Vec<usize>>,
+    /// Positions written by the current stage (deduped via marks).
+    changed: Vec<usize>,
+    changed_marks: Vec<u32>,
+    changed_gen: u32,
     pub stats: ResolveStats,
 }
 
@@ -93,7 +100,17 @@ impl ResolverScratch {
         self.cur.clear();
         self.seg_starts.clear();
         self.cand_positions.clear();
+        self.changed.clear();
         self.stats = ResolveStats::default();
+    }
+
+    fn next_changed_gen(&mut self) -> u32 {
+        self.changed_gen = self.changed_gen.wrapping_add(1);
+        if self.changed_gen == 0 {
+            self.changed_marks.iter_mut().for_each(|m| *m = 0);
+            self.changed_gen = 1;
+        }
+        self.changed_gen
     }
 
     /// Capacities of the two reusable row buffers (`prev`, `cur`).
@@ -152,6 +169,39 @@ impl GlyphIndex {
     }
 }
 
+/// Load-time CSR index: glyph -> stages whose candidate bitmap
+/// contains the glyph, in ascending stage order. Used to maintain
+/// per-stage candidate positions incrementally across stages.
+/// `None` on the resolver means the index was too large (or fuel ran
+/// out) and the scan fallback path is used for every row.
+#[derive(Debug, Default)]
+struct GlyphStages {
+    glyphs: Vec<Gid>,
+    ranges: Vec<(u32, u32)>,
+    flat: Vec<u16>,
+}
+
+impl GlyphStages {
+    fn stages_for(&self, g: Gid) -> &[u16] {
+        match self.glyphs.binary_search(&g) {
+            Ok(i) => {
+                let (start, len) = self.ranges[i];
+                let start = start as usize;
+                self.flat.get(start..start + len as usize).unwrap_or(&[])
+            }
+            Err(_) => &[],
+        }
+    }
+}
+
+/// Cap on total glyph->stage index entries; above this the scan
+/// fallback is used instead of building the index.
+const MAX_GLYPH_STAGE_ENTRIES: u64 = 2_000_000;
+/// Adaptive fallback: if building initial candidate lists would push
+/// more than this many (cell, stage) pairs per cell on average, use
+/// full bitmap scans for the row instead.
+const MAX_INDEX_PUSHES_PER_CELL: usize = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StageKind {
     Single,
@@ -177,6 +227,7 @@ pub struct RowResolver {
     rules: Vec<ResolverRule>,
     class_defs: Vec<ClassDefRanges>,
     preds: Vec<Pred>,
+    glyph_stages: Option<GlyphStages>,
     max_seq: u16,
     logged_exhaustion: AtomicBool,
 }
@@ -288,6 +339,15 @@ fn enumerate_anchor_glyphs(pred: &Pred, defs: &[ClassDefRanges], out: &mut Vec<G
     }
 }
 
+fn record_changed(changed: &mut Vec<usize>, marks: &mut [u32], stamp: u32, pos: usize) {
+    if let Some(m) = marks.get_mut(pos) {
+        if *m != stamp {
+            *m = stamp;
+            changed.push(pos);
+        }
+    }
+}
+
 impl RowResolver {
     pub fn stage_count(&self) -> usize {
         self.stages.len()
@@ -313,6 +373,11 @@ impl RowResolver {
     /// context before cell i (missing entries count as false).
     /// Returns per-cell glyph ids; on work-budget exhaustion returns
     /// the raw row plainly.
+    ///
+    /// Candidate positions come from the glyph->stage index when it
+    /// fits the row (maintained incrementally as stages rewrite
+    /// cells), else from per-stage bitmap scans. Both paths execute
+    /// stages identically given the same candidate positions.
     pub fn resolve_row(
         &self,
         glyphs: &[Gid],
@@ -333,45 +398,80 @@ impl RowResolver {
             }
             scratch.seg_starts.push(seg);
         }
+        if scratch.changed_marks.len() < n {
+            scratch.changed_marks.resize(n, 0);
+        }
+        if scratch.stage_cand.len() != self.plans.len() {
+            scratch.stage_cand.resize_with(self.plans.len(), Vec::new);
+        }
 
-        for plan in &self.plans {
+        let mut use_index = false;
+        if self.glyph_stages.is_some() {
+            match self.build_initial_candidates(scratch, n) {
+                Ok(true) => use_index = true,
+                Ok(false) => {}
+                Err(()) => return self.plain(glyphs, scratch),
+            }
+        }
+
+        for (k, plan) in self.plans.iter().enumerate() {
             scratch.stats.stages_checked += 1;
-            if !plan.has_candidates {
-                continue;
-            }
-            scratch.cand_positions.clear();
-            for i in 0..n {
-                scratch.stats.prefilter_tests += 1;
-                if scratch.stats.over_budget() {
-                    return self.plain(glyphs, scratch);
+            let mut positions: Vec<usize>;
+            if use_index {
+                if scratch.stage_cand[k].is_empty() {
+                    continue;
                 }
-                if bitmap_test(&plan.bitmap, scratch.prev[i]) {
-                    scratch.cand_positions.push(i);
+                positions = std::mem::take(&mut scratch.stage_cand[k]);
+            } else {
+                if !plan.has_candidates {
+                    continue;
                 }
-            }
-            if scratch.cand_positions.is_empty() {
-                continue;
+                scratch.cand_positions.clear();
+                for i in 0..n {
+                    scratch.stats.prefilter_tests += 1;
+                    if scratch.stats.over_budget() {
+                        return self.plain(glyphs, scratch);
+                    }
+                    if bitmap_test(&plan.bitmap, scratch.prev[i]) {
+                        scratch.cand_positions.push(i);
+                    }
+                }
+                if scratch.cand_positions.is_empty() {
+                    continue;
+                }
+                positions = std::mem::take(&mut scratch.cand_positions);
             }
             scratch.stats.stages_engaged += 1;
             scratch.cur.clear();
             scratch.cur.extend_from_slice(&scratch.prev);
+            scratch.changed.clear();
+            let stamp = scratch.next_changed_gen();
 
             match plan.kind {
                 StageKind::Single => {
                     if let Some(Some(ResolverLookup::Single(pairs))) =
                         self.lookups.get(usize::from(plan.lookup))
                     {
-                        for ci in 0..scratch.cand_positions.len() {
-                            let i = scratch.cand_positions[ci];
+                        for &i in &positions {
                             let g = scratch.cur[i];
                             if let Ok(pos) = pairs.binary_search_by_key(&g, |&(inp, _)| inp) {
-                                scratch.cur[i] = pairs[pos].1;
+                                let nv = pairs[pos].1;
+                                if nv != g {
+                                    scratch.cur[i] = nv;
+                                    if use_index {
+                                        record_changed(
+                                            &mut scratch.changed,
+                                            &mut scratch.changed_marks,
+                                            stamp,
+                                            i,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 StageKind::Reverse => {
-                    let positions = std::mem::take(&mut scratch.cand_positions);
                     let ok = self.apply_reverse_stage(
                         plan.lookup,
                         &scratch.prev,
@@ -379,8 +479,11 @@ impl RowResolver {
                         breaks,
                         &mut scratch.stats,
                         &positions,
+                        use_index,
+                        &mut scratch.changed,
+                        &mut scratch.changed_marks,
+                        stamp,
                     );
-                    scratch.cand_positions = positions;
                     if !ok {
                         return self.plain(glyphs, scratch);
                     }
@@ -388,8 +491,7 @@ impl RowResolver {
                 StageKind::Contextual => {
                     let mut skip_until = 0usize;
                     let mut cur_seg: Option<usize> = None;
-                    for ci in 0..scratch.cand_positions.len() {
-                        let i = scratch.cand_positions[ci];
+                    for &i in &positions {
                         let seg = scratch.seg_starts[i];
                         if cur_seg != Some(seg) {
                             if cur_seg.is_some() {
@@ -413,6 +515,10 @@ impl RowResolver {
                             i,
                             0,
                             &mut skip_until,
+                            use_index,
+                            &mut scratch.changed,
+                            &mut scratch.changed_marks,
+                            stamp,
                         );
                         if matches!(outcome, ApplyOutcome::BudgetOut) || scratch.stats.over_budget()
                         {
@@ -426,15 +532,116 @@ impl RowResolver {
                     }
                 }
             }
+
+            if use_index {
+                scratch.stage_cand[k] = positions;
+                if !self.update_future_candidates(scratch, k) {
+                    return self.plain(glyphs, scratch);
+                }
+            } else {
+                scratch.cand_positions = positions;
+            }
             std::mem::swap(&mut scratch.prev, &mut scratch.cur);
         }
         scratch.prev.clone()
+    }
+
+    /// Build per-stage candidate position lists for the raw row from
+    /// the glyph->stage index. Returns Ok(true) when the index path
+    /// is used, Ok(false) when the row is too dense for it (caller
+    /// falls back to bitmap scans), Err(()) on budget exhaustion.
+    fn build_initial_candidates(
+        &self,
+        scratch: &mut ResolverScratch,
+        n: usize,
+    ) -> Result<bool, ()> {
+        let Some(gs) = &self.glyph_stages else {
+            return Ok(false);
+        };
+        for v in scratch.stage_cand.iter_mut() {
+            v.clear();
+        }
+        let mut pushes = 0usize;
+        let limit = MAX_INDEX_PUSHES_PER_CELL.saturating_mul(n);
+        for i in 0..n {
+            for &s in gs.stages_for(scratch.prev[i]) {
+                pushes += 1;
+                if pushes > limit {
+                    return Ok(false);
+                }
+                scratch.stats.prefilter_tests += 1;
+                if scratch.stats.over_budget() {
+                    return Err(());
+                }
+                scratch.stage_cand[s as usize].push(i);
+            }
+        }
+        Ok(true)
+    }
+
+    /// After stage `done`, update future stages' candidate lists for
+    /// positions whose glyph changed. Returns false on budget
+    /// exhaustion (caller renders plainly).
+    fn update_future_candidates(&self, scratch: &mut ResolverScratch, done_stage: usize) -> bool {
+        let Some(gs) = &self.glyph_stages else {
+            return true;
+        };
+        for ci in 0..scratch.changed.len() {
+            let pos = scratch.changed[ci];
+            let old_g = scratch.prev[pos];
+            let new_g = scratch.cur[pos];
+            if old_g == new_g {
+                continue;
+            }
+            let old_stages = gs.stages_for(old_g);
+            let new_stages = gs.stages_for(new_g);
+            let (mut a, mut b) = (0usize, 0usize);
+            while a < old_stages.len() || b < new_stages.len() {
+                let s = if b >= new_stages.len()
+                    || (a < old_stages.len() && old_stages[a] <= new_stages[b])
+                {
+                    let v = old_stages[a];
+                    a += 1;
+                    v
+                } else {
+                    let v = new_stages[b];
+                    b += 1;
+                    v
+                };
+                // (Duplicates across the two lists are harmless:
+                // insert/remove below are idempotent.)
+                let sidx = s as usize;
+                if sidx <= done_stage {
+                    continue;
+                }
+                scratch.stats.prefilter_tests += 1;
+                if scratch.stats.over_budget() {
+                    return false;
+                }
+                let Some(plan) = self.plans.get(sidx) else {
+                    continue;
+                };
+                let in_new = bitmap_test(&plan.bitmap, new_g);
+                let list = &mut scratch.stage_cand[sidx];
+                match list.binary_search(&pos) {
+                    Ok(idx) if !in_new => {
+                        list.remove(idx);
+                    }
+                    Err(idx) if in_new => {
+                        list.insert(idx, pos);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 
     /// Reverse-chain single-substitution stage over candidate
     /// positions, right-to-left. Backtrack reads left cells in `prev`
     /// (not yet processed); lookahead reads right cells in `cur`
     /// (already rewritten). Returns false on budget exhaustion.
+    #[allow(clippy::too_many_arguments)]
     fn apply_reverse_stage(
         &self,
         lookup_idx: u16,
@@ -443,6 +650,10 @@ impl RowResolver {
         breaks: &[bool],
         stats: &mut ResolveStats,
         positions: &[usize],
+        track_changed: bool,
+        changed: &mut Vec<usize>,
+        changed_marks: &mut [u32],
+        changed_gen: u32,
     ) -> bool {
         let n = cur.len();
         let Some(Some(ResolverLookup::Reverse(tables))) = self.lookups.get(usize::from(lookup_idx))
@@ -507,6 +718,9 @@ impl RowResolver {
                 let Some(&out) = table.substitutes.get(sub_index) else {
                     continue;
                 };
+                if track_changed && out != cur[i] {
+                    record_changed(changed, changed_marks, changed_gen, i);
+                }
                 cur[i] = out;
                 break; // first matching subtable wins
             }
@@ -532,6 +746,10 @@ impl RowResolver {
         anchor: usize,
         depth: u32,
         skip_until: &mut usize,
+        track_changed: bool,
+        changed: &mut Vec<usize>,
+        changed_marks: &mut [u32],
+        changed_gen: u32,
     ) -> ApplyOutcome {
         if anchor >= cur.len() {
             return ApplyOutcome::NoMatch;
@@ -544,7 +762,13 @@ impl RowResolver {
                 let val = cur[anchor];
                 match pairs.binary_search_by_key(&val, |&(inp, _)| inp) {
                     Ok(pos) => {
-                        cur[anchor] = pairs[pos].1;
+                        let nv = pairs[pos].1;
+                        if nv != val {
+                            cur[anchor] = nv;
+                            if track_changed {
+                                record_changed(changed, changed_marks, changed_gen, anchor);
+                            }
+                        }
                         ApplyOutcome::Matched
                     }
                     Err(_) => ApplyOutcome::NoMatch,
@@ -675,6 +899,10 @@ impl RowResolver {
                                     target_pos,
                                     depth,
                                     skip_until,
+                                    track_changed,
+                                    changed,
+                                    changed_marks,
+                                    changed_gen,
                                 ),
                                 _ => ApplyOutcome::NoMatch,
                             }
@@ -689,6 +917,10 @@ impl RowResolver {
                                 target_pos,
                                 depth + 1,
                                 skip_until,
+                                track_changed,
+                                changed,
+                                changed_marks,
+                                changed_gen,
                             )
                         };
                         if matches!(outcome, ApplyOutcome::BudgetOut) {
@@ -718,6 +950,51 @@ enum ApplyOutcome {
     Matched,
     NoMatch,
     BudgetOut,
+}
+
+/// Build the glyph->stage CSR index from stage bitmaps. Returns
+/// None (scan fallback) when the entry count exceeds the cap or the
+/// fuel charge fails; never fails the resolver build.
+fn build_glyph_stages(plans: &[StagePlan], fuel: &mut Fuel) -> Option<GlyphStages> {
+    let mut total: u64 = 0;
+    for plan in plans {
+        for &w in &plan.bitmap {
+            total = total.saturating_add(u64::from(w.count_ones()));
+        }
+    }
+    if total > MAX_GLYPH_STAGE_ENTRIES || fuel.spend(total).is_err() {
+        return None;
+    }
+    let mut map: BTreeMap<Gid, Vec<u16>> = BTreeMap::new();
+    for (si, plan) in plans.iter().enumerate() {
+        let s = u16::try_from(si).ok()?;
+        for (wi, &word0) in plan.bitmap.iter().enumerate() {
+            let mut word = word0;
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                let g = wi * 64 + tz;
+                if g <= usize::from(u16::MAX) {
+                    map.entry(g as u16).or_default().push(s);
+                }
+                word &= word - 1;
+            }
+        }
+    }
+    let mut glyphs: Vec<Gid> = Vec::with_capacity(map.len());
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(map.len());
+    let mut flat: Vec<u16> = Vec::with_capacity(total as usize);
+    for (g, stages) in map {
+        glyphs.push(g);
+        let start = u32::try_from(flat.len()).ok()?;
+        let len = u32::try_from(stages.len()).ok()?;
+        ranges.push((start, len));
+        flat.extend(stages);
+    }
+    Some(GlyphStages {
+        glyphs,
+        ranges,
+        flat,
+    })
 }
 
 /// Build a row resolver from the extracted program. `compiled` marks
@@ -918,9 +1195,11 @@ pub fn build_resolver(
         });
     }
 
+    let glyph_stages = build_glyph_stages(&plans, fuel);
     Ok(RowResolver {
         stages: stage_list,
         plans,
+        glyph_stages,
         lookups,
         lookup_index,
         rules,
