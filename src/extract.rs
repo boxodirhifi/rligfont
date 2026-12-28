@@ -3,10 +3,10 @@
 //! All version churn stays here; everything downstream sees the owned IR.
 //!
 //! Capability boundary (ENDGOAL §3b): accept SingleSubst 1|2,
-//! Chained/SequenceContext 1|2|3, Coverage/ClassDef 1|2. Everything else
-//! is a typed `UnsupportedFormat` via a `_` guard arm — Format4/5/6 type
-//! names are never imported, so this compiles however many variants the
-//! pinned crate exposes.
+//! ReverseChainSingleSubst 1 (type 8), Chained/SequenceContext 1|2|3,
+//! Coverage/ClassDef 1|2. Everything else is a typed `UnsupportedFormat`
+//! via a `_` guard arm — Format4/5/6 type names are never imported, so this
+//! compiles however many variants the pinned crate exposes.
 //!
 //! Extension lookups (raw type 7) are auto-unwrapped by `subtables()`;
 //! never hand-walked (§3d). The unwrapped body's format is still subject
@@ -14,7 +14,9 @@
 
 use std::collections::BTreeSet;
 
-use read_fonts::tables::gsub::{SingleSubst, SubstitutionLookup, SubstitutionSubtables};
+use read_fonts::tables::gsub::{
+    ReverseChainSingleSubst, SingleSubst, SubstitutionLookup, SubstitutionSubtables,
+};
 use read_fonts::tables::layout::{
     ChainedSequenceContext, ClassDef, CoverageTable, ScriptTags, SequenceContext,
     SequenceLookupRecord,
@@ -22,7 +24,9 @@ use read_fonts::tables::layout::{
 use read_fonts::types::{GlyphId, Tag};
 use read_fonts::{FontRef, TableProvider};
 
-use crate::ir::{Action, ClassDefRanges, Coverage, Gid, Lookup, LookupBody, Pred, Program, Rule};
+use crate::ir::{
+    Action, ClassDefRanges, Coverage, Gid, Lookup, LookupBody, Pred, Program, ReverseSubtable, Rule,
+};
 use crate::{CompileError, Fuel, MAX_CLOSURE, MAX_CONTEXT, MAX_LOOKUPS, MAX_RULES};
 
 fn read_err<E: std::fmt::Display>(e: E) -> CompileError {
@@ -468,6 +472,70 @@ fn single_subtable(
     }
 }
 
+fn reverse_subtable(
+    s: &ReverseChainSingleSubst<'_>,
+    idx: u16,
+    fuel: &mut Fuel,
+) -> Result<ReverseSubtable, CompileError> {
+    match s {
+        ReverseChainSingleSubst::Format1(f) => {
+            let bt_count = usize::from(f.backtrack_glyph_count());
+            let la_count = usize::from(f.lookahead_glyph_count());
+            // Context cap checked before allocating the context arrays.
+            let context_len = 1usize
+                .checked_add(bt_count)
+                .and_then(|n| n.checked_add(la_count))
+                .ok_or(CompileError::CapExceeded("context"))?;
+            if context_len > MAX_CONTEXT {
+                return Err(CompileError::CapExceeded("context"));
+            }
+            let cov = f.coverage().map_err(read_err)?;
+            let input_coverage = cov_ranges(&cov, idx, fuel)?;
+            let mut backtrack_coverages = Vec::with_capacity(bt_count);
+            for c in f.backtrack_coverages().iter() {
+                fuel.spend(1)?;
+                let c = c.map_err(read_err)?;
+                backtrack_coverages.push(cov_ranges(&c, idx, fuel)?);
+            }
+            let mut lookahead_coverages = Vec::with_capacity(la_count);
+            for c in f.lookahead_coverages().iter() {
+                fuel.spend(1)?;
+                let c = c.map_err(read_err)?;
+                lookahead_coverages.push(cov_ranges(&c, idx, fuel)?);
+            }
+            let declared = usize::from(f.glyph_count());
+            let raw_subs = f.substitute_glyph_ids();
+            if declared != raw_subs.len() {
+                return Err(CompileError::ReadFonts(
+                    "reverse glyph count mismatch".into(),
+                ));
+            }
+            let population = usize::try_from(input_coverage.population()).map_err(|_| {
+                CompileError::ReadFonts("reverse coverage population overflow".into())
+            })?;
+            if population != raw_subs.len() {
+                return Err(CompileError::ReadFonts(
+                    "reverse substitute count mismatch".into(),
+                ));
+            }
+            let mut substitutes = Vec::with_capacity(raw_subs.len());
+            for g in raw_subs {
+                fuel.spend(1)?;
+                substitutes.push(g.get().to_u16());
+            }
+            let table = ReverseSubtable {
+                input_coverage,
+                backtrack_coverages,
+                lookahead_coverages,
+                substitutes,
+            };
+            table.validate()?;
+            Ok(table)
+        }
+        _ => Err(unsupported("reverse-chain-single", s.subst_format(), idx)),
+    }
+}
+
 fn parse_lookup(
     lookup: &SubstitutionLookup<'_>,
     idx: u16,
@@ -503,11 +571,18 @@ fn parse_lookup(
             }
             LookupBody::Contextual(tables)
         }
+        SubstitutionSubtables::Reverse(subs) => {
+            let mut tables = Vec::new();
+            for sub in subs.iter() {
+                let sub = sub.map_err(read_err)?;
+                tables.push(reverse_subtable(&sub, idx, fuel)?);
+            }
+            LookupBody::Reverse(tables)
+        }
         SubstitutionSubtables::EmptyExtension => LookupBody::EmptyExtension,
         SubstitutionSubtables::Multiple(_)
         | SubstitutionSubtables::Alternate(_)
-        | SubstitutionSubtables::Ligature(_)
-        | SubstitutionSubtables::Reverse(_) => LookupBody::NonPerCell { raw_type },
+        | SubstitutionSubtables::Ligature(_) => LookupBody::NonPerCell { raw_type },
     };
     Ok(Lookup {
         index: idx,
@@ -757,6 +832,39 @@ mod tests {
             v.extend(w24(*s));
         }
         v.extend(cov);
+        v
+    }
+    fn reverse1(
+        cov: Vec<u8>,
+        backtrack: Vec<Vec<u8>>,
+        lookahead: Vec<Vec<u8>>,
+        subs: &[u16],
+    ) -> Vec<u8> {
+        // fmt, covOff, btCount, btOffs[], laCount, laOffs[], glyphCount,
+        // substituteGlyphIDs[], then coverage tables.
+        let bt_count = backtrack.len();
+        let la_count = lookahead.len();
+        let header = 10 + 2 * bt_count + 2 * la_count + 2 * subs.len();
+        let mut blobs = Vec::new();
+        blobs.push(cov);
+        blobs.extend(backtrack);
+        blobs.extend(lookahead);
+        let offsets = offs_from(header, &blobs);
+        let mut v = cat(&[w16(1), w16(offsets[0]), w16(bt_count as u16)]);
+        for o in &offsets[1..1 + bt_count] {
+            v.extend(w16(*o));
+        }
+        v.extend(w16(la_count as u16));
+        for o in &offsets[1 + bt_count..1 + bt_count + la_count] {
+            v.extend(w16(*o));
+        }
+        v.extend(w16(subs.len() as u16));
+        for s in subs {
+            v.extend(w16(*s));
+        }
+        for b in &blobs {
+            v.extend(b);
+        }
         v
     }
     fn ruleset(rules: &[Vec<u8>]) -> Vec<u8> {
@@ -1276,6 +1384,225 @@ mod tests {
             false,
         );
         assert_eq!(compile_font(&bytes).unwrap().tier, Tier::Transducer);
+    }
+
+    #[test]
+    fn nested_contextual_record_backtrack_propagates() {
+        // Outer contextual (lookup 0) matches [10, 11] and applies nested
+        // contextual lookup 1 at sequence_index 1 (glyph 11). The nested
+        // rule has backtrack [10] and applies single lookup 2 (11 -> 100).
+        // The nested backtrack must be evaluated at the target position
+        // (after glyph 10), not at the outer anchor's empty prefix.
+        let bytes = build_font(
+            &[
+                (
+                    6,
+                    vec![chain3(
+                        vec![],
+                        vec![cov1(&[10]), cov1(&[11])],
+                        vec![],
+                        &[(1, 1)],
+                    )],
+                ),
+                (
+                    6,
+                    vec![chain3(
+                        vec![cov1(&[10])],
+                        vec![cov1(&[11])],
+                        vec![],
+                        &[(0, 2)],
+                    )],
+                ),
+                (1, vec![single2(cov1(&[11]), &[100])]),
+            ],
+            &[0],
+            false,
+        );
+        let model = compile_font(&bytes).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        let out = resolver.resolve_row(&[10, 11], &[false, false], &mut scratch);
+        assert_eq!(out, vec![10, 100], "nested backtrack must propagate");
+
+        // Negative control: nested backtrack [12] is not satisfied by the
+        // preceding glyph 10, so the nested substitution must not fire.
+        let bytes = build_font(
+            &[
+                (
+                    6,
+                    vec![chain3(
+                        vec![],
+                        vec![cov1(&[10]), cov1(&[11])],
+                        vec![],
+                        &[(1, 1)],
+                    )],
+                ),
+                (
+                    6,
+                    vec![chain3(
+                        vec![cov1(&[12])],
+                        vec![cov1(&[11])],
+                        vec![],
+                        &[(0, 2)],
+                    )],
+                ),
+                (1, vec![single2(cov1(&[11]), &[100])]),
+            ],
+            &[0],
+            false,
+        );
+        let model = compile_font(&bytes).unwrap();
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let out = resolver.resolve_row(&[10, 11], &[false, false], &mut scratch);
+        assert_eq!(out, vec![10, 11], "unsatisfied nested backtrack blocks");
+    }
+
+    #[test]
+    fn reverse_chain_rejects_format2_and_bad_counts_and_cap() {
+        // Format2 (ISO wide) is outside the capability boundary: typed
+        // UnsupportedFormat, not a panic.
+        let f2 = cat(&[w16(2), w32(13), w16(0), w16(0), w24(0)]);
+        assert!(matches!(
+            compile_font(&unsupported_font(f2, 8)),
+            Err(CompileError::UnsupportedFormat {
+                what: "reverse-chain-single",
+                format: 2,
+                lookup: 0
+            })
+        ));
+
+        // Substitute count must equal input coverage population.
+        let bad_count = build_font(
+            &[(8, vec![reverse1(cov1(&[10, 11]), vec![], vec![], &[100])])],
+            &[0],
+            false,
+        );
+        assert!(matches!(
+            compile_font(&bad_count),
+            Err(CompileError::ReadFonts(_))
+        ));
+
+        // Context len > MAX_CONTEXT is a typed CapExceeded in extraction.
+        let too_deep = build_font(
+            &[(
+                8,
+                vec![reverse1(
+                    cov1(&[10]),
+                    vec![cov1(&[11]); MAX_CONTEXT],
+                    vec![],
+                    &[100],
+                )],
+            )],
+            &[0],
+            false,
+        );
+        let mut fuel = Fuel::new(crate::COMPILE_FUEL);
+        assert!(matches!(
+            extract(&too_deep, &mut fuel),
+            Err(CompileError::CapExceeded("context"))
+        ));
+    }
+
+    #[test]
+    fn reverse_chain_first_subtable_with_matching_context_wins() {
+        // Subtable 0 matches input 10 only with left backtrack 40.
+        // Subtable 1 matches input 10 with no context. If subtable 0's
+        // context fails (row [30, 10]), subtable 1 must still apply;
+        // with row [40, 10], subtable 0 wins (50, not 100).
+        let bytes = build_font(
+            &[(
+                8,
+                vec![
+                    reverse1(cov1(&[10]), vec![cov1(&[40])], vec![], &[50]),
+                    reverse1(cov1(&[10]), vec![], vec![], &[100]),
+                ],
+            )],
+            &[0],
+            false,
+        );
+        let model = compile_font(&bytes).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[30, 10], &[false; 2], &mut scratch),
+            vec![30, 100]
+        );
+        assert_eq!(
+            resolver.resolve_row(&[40, 10], &[false; 2], &mut scratch),
+            vec![40, 50]
+        );
+        // Context out of row bounds / break must simply not match.
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![100]
+        );
+        assert_eq!(
+            resolver.resolve_row(&[40, 10], &[false, true], &mut scratch),
+            vec![40, 100]
+        );
+    }
+
+    #[test]
+    fn reverse_chain_single_asymmetric_context_orientation() {
+        // Input 10 -> 100 requires logical backtrack (left, unprocessed)
+        // glyph 20 and logical lookahead (right, already processed) glyph 30.
+        let bytes = build_font(
+            &[(
+                8,
+                vec![reverse1(
+                    cov1(&[10]),
+                    vec![cov1(&[20])],
+                    vec![cov1(&[30])],
+                    &[100],
+                )],
+            )],
+            &[0],
+            false,
+        );
+        let model = compile_font(&bytes).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(
+            model.oracle_routes.is_empty(),
+            "type 8 must not route Oracle"
+        );
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+
+        // Logical row [20, 10, 30]: 20 is left (backtrack), 30 is right
+        // (lookahead) -> 10 substitutes to 100.
+        let out = resolver.resolve_row(&[20, 10, 30], &[false; 3], &mut scratch);
+        assert_eq!(out, vec![20, 100, 30]);
+
+        // Mirrored context [30, 10, 20] must NOT substitute; the flipped
+        // orientation would have matched this row instead of the one above.
+        let out = resolver.resolve_row(&[30, 10, 20], &[false; 3], &mut scratch);
+        assert_eq!(out, vec![30, 10, 20]);
+    }
+
+    #[test]
+    fn reverse_chain_single_processes_right_to_left_with_subtables() {
+        // Subtable 0: 20 -> 30 with no context. Subtable 1: 10 -> 100
+        // requiring lookahead (already-processed right cell) 30.
+        // Right-to-left processing turns [10, 20] into [100, 30].
+        let bytes = build_font(
+            &[(
+                8,
+                vec![
+                    reverse1(cov1(&[20]), vec![], vec![], &[30]),
+                    reverse1(cov1(&[10]), vec![], vec![cov1(&[30])], &[100]),
+                ],
+            )],
+            &[0],
+            false,
+        );
+        let model = compile_font(&bytes).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        let out = resolver.resolve_row(&[10, 20], &[false; 2], &mut scratch);
+        assert_eq!(out, vec![100, 30]);
     }
 
     #[test]

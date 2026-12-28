@@ -72,6 +72,23 @@ impl Coverage {
             .is_ok()
     }
 
+    /// Coverage index of `g` (number of covered glyphs before it), or
+    /// `None` if `g` is not covered. Used to index substitute glyph arrays.
+    pub fn index(&self, g: Gid) -> Option<usize> {
+        let mut index: u64 = 0;
+        for &(s, e) in &self.ranges {
+            if g < s {
+                return None;
+            }
+            if g <= e {
+                let offset = u64::from(g) - u64::from(s);
+                return usize::try_from(index.checked_add(offset)?).ok();
+            }
+            index = index.saturating_add(u64::from(e) - u64::from(s) + 1);
+        }
+        None
+    }
+
     /// Total glyph population (checked; saturating only as a last resort —
     /// extraction caps expansion before calling this on font-derived data).
     pub fn population(&self) -> u64 {
@@ -184,6 +201,42 @@ impl Rule {
     }
 }
 
+/// One ReverseChainSingleSubst (GSUB type 8, Format1) subtable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReverseSubtable {
+    pub input_coverage: Coverage,
+    /// Logical-order backtrack: nearest-first to the left. Index 0
+    /// matches the cell immediately before the input (not yet touched
+    /// by this stage's right-to-left pass).
+    pub backtrack_coverages: Vec<Coverage>,
+    /// Logical-order lookahead: nearest-first to the right. Index 0
+    /// matches the cell immediately after the input (already rewritten
+    /// by this stage's right-to-left pass).
+    pub lookahead_coverages: Vec<Coverage>,
+    /// Output glyphs indexed by `input_coverage.index(input)`.
+    pub substitutes: Vec<Gid>,
+}
+
+impl ReverseSubtable {
+    pub fn context_len(&self) -> usize {
+        1 + self.backtrack_coverages.len() + self.lookahead_coverages.len()
+    }
+
+    pub fn validate(&self) -> Result<(), CompileError> {
+        if self.context_len() > MAX_CONTEXT {
+            return Err(CompileError::CapExceeded("context"));
+        }
+        let population = usize::try_from(self.input_coverage.population())
+            .map_err(|_| CompileError::ReadFonts("reverse coverage population overflow".into()))?;
+        if population != self.substitutes.len() {
+            return Err(CompileError::ReadFonts(
+                "reverse substitute count mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Body of one GSUB lookup reachable from the enabled features.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LookupBody {
@@ -194,8 +247,12 @@ pub enum LookupBody {
     /// subtables in order, rules in order, first match wins. Type 5 is
     /// the same IR with empty backtrack/lookahead.
     Contextual(Vec<Vec<Rule>>),
-    /// Multiple/Alternate/Ligature/Reverse subst: outside the per-cell
-    /// path; routed to the oracle per-lookup (§3j).
+    /// Reverse-chain single substitution (type 8, Format1): subtables in
+    /// order, first subtable whose input coverage and context match wins.
+    /// Processed as a full right-to-left stage pass.
+    Reverse(Vec<ReverseSubtable>),
+    /// Multiple/Alternate/Ligature subst: outside the per-cell path;
+    /// routed to the oracle per-lookup (§3j).
     NonPerCell { raw_type: u16 },
     /// Extension lookup with no effective subtable: no-op skip (§3d).
     EmptyExtension,
@@ -288,6 +345,30 @@ mod tests {
         assert!(!zero.matches(&defs, 11));
         assert!(Pred::ClassEq { def: 0, class: 3 }.matches(&defs, 11));
         assert!(!Pred::ClassEq { def: 0, class: 3 }.matches(&defs, 0));
+    }
+
+    #[test]
+    fn reverse_subtable_validation_typed_errors() {
+        let mut t = ReverseSubtable {
+            input_coverage: Coverage::from_ranges(vec![(10, 10), (11, 11)]),
+            backtrack_coverages: vec![],
+            lookahead_coverages: vec![],
+            substitutes: vec![100],
+        };
+        assert!(matches!(t.validate(), Err(CompileError::ReadFonts(_))));
+        t.substitutes = vec![100, 101];
+        assert_eq!(t.validate(), Ok(()));
+        t.backtrack_coverages = vec![Coverage::singleton(1); MAX_CONTEXT];
+        assert_eq!(t.validate(), Err(CompileError::CapExceeded("context")));
+        // Coverage::index matches population order across merged ranges.
+        let cov = Coverage::from_ranges(vec![(5, 7), (10, 10), (20, 21)]);
+        assert_eq!(cov.population(), 6);
+        assert_eq!(cov.index(5), Some(0));
+        assert_eq!(cov.index(7), Some(2));
+        assert_eq!(cov.index(10), Some(3));
+        assert_eq!(cov.index(21), Some(5));
+        assert_eq!(cov.index(22), None);
+        assert_eq!(cov.index(9), None);
     }
 
     #[test]

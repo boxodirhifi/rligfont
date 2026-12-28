@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 /target/
 /fonts/
+/perf.data*
+/heaptrack.*
+/callgrind.out.*

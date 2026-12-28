@@ -1205,18 +1205,36 @@ fn compile_inner(
     }
     // Validate rules (context cap) for IR-constructed programs.
     for slot in program.lookups.iter().flatten() {
-        if let LookupBody::Contextual(subs) = &slot.body {
-            for sub in subs {
-                for rule in sub {
-                    if rule.context_len() > MAX_CONTEXT {
-                        return Ok(disabled_model(
-                            "cap exceeded: context".into(),
-                            stats,
-                            vec![],
-                        ));
+        match &slot.body {
+            LookupBody::Contextual(subs) => {
+                for sub in subs {
+                    for rule in sub {
+                        if rule.context_len() > MAX_CONTEXT {
+                            return Ok(disabled_model(
+                                "cap exceeded: context".into(),
+                                stats,
+                                vec![],
+                            ));
+                        }
                     }
                 }
             }
+            LookupBody::Reverse(tables) => {
+                for table in tables {
+                    match table.validate() {
+                        Ok(()) => {}
+                        Err(CompileError::CapExceeded(what)) => {
+                            return Ok(disabled_model(
+                                format!("cap exceeded: {what}"),
+                                stats,
+                                vec![],
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1285,20 +1303,15 @@ fn compile_inner(
             LookupBody::NonPerCell { .. } => {
                 routes.push(OracleRoute {
                     lookup: i,
-                    reason: "non-per-cell lookup (multiple/alternate/ligature/reverse)",
+                    reason: "non-per-cell lookup (multiple/alternate/ligature)",
                 });
                 continue;
             }
             LookupBody::EmptyExtension => continue, // no-op skip
             _ => {}
         }
-        if l.flags & 0x01 != 0 {
-            routes.push(OracleRoute {
-                lookup: i,
-                reason: "right-to-left lookup flag",
-            });
-            continue;
-        }
+        // Direction is dictated by lookup type (type 8 is the reverse
+        // stage); the RIGHT_TO_LEFT flag bit does not select it.
         if l.flags & 0x06 != 0 {
             routes.push(OracleRoute {
                 lookup: i,
@@ -2079,6 +2092,88 @@ mod tests {
         );
     }
 
+    fn reverse_lookup(reverse: crate::ir::ReverseSubtable, flags: u16) -> Lookup {
+        Lookup {
+            index: 0,
+            raw_type: 8,
+            flags,
+            body: LookupBody::Reverse(vec![reverse]),
+        }
+    }
+
+    #[test]
+    fn reverse_rtl_flag_does_not_route_but_skip_flags_do() {
+        use crate::ir::{Coverage, ReverseSubtable};
+        let rt = ReverseSubtable {
+            input_coverage: Coverage::singleton(10),
+            backtrack_coverages: vec![],
+            lookahead_coverages: vec![],
+            substitutes: vec![100],
+        };
+        // 0x01 RIGHT_TO_LEFT must not affect direction/routing.
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(reverse_lookup(rt.clone(), 0x01))];
+        p.feature_lookups = vec![0];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.tier, Tier::Transducer);
+        assert!(model.oracle_routes.is_empty());
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[10], &[false], &mut scratch),
+            vec![100]
+        );
+
+        // 0x02 IGNORE_BASE_GLYPHS still routes to Oracle.
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(reverse_lookup(rt, 0x02)),
+            Some(Lookup {
+                index: 1,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(20, 200)]]),
+            }),
+        ];
+        p.feature_lookups = vec![0, 1];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.oracle_routes.len(), 1);
+        assert_eq!(model.oracle_routes[0].lookup, 0);
+        assert_eq!(
+            model.oracle_routes[0].reason,
+            "IGNORE_BASE_GLYPHS/IGNORE_LIGATURES skip flag"
+        );
+        let resolver = model.resolver.as_ref().expect("resolver present");
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        assert_eq!(
+            resolver.resolve_row(&[10, 20], &[false; 2], &mut scratch),
+            vec![10, 200]
+        );
+
+        // 0x04 IGNORE_LIGATURES likewise routes to Oracle.
+        let rt2 = ReverseSubtable {
+            input_coverage: Coverage::singleton(10),
+            backtrack_coverages: vec![],
+            lookahead_coverages: vec![],
+            substitutes: vec![100],
+        };
+        let mut p = Program {
+            num_glyphs: 300,
+            ..Default::default()
+        };
+        p.lookups = vec![Some(reverse_lookup(rt2, 0x04))];
+        p.feature_lookups = vec![0];
+        let model = compile_program(p).unwrap();
+        assert_eq!(model.oracle_routes.len(), 1);
+        assert_eq!(model.oracle_routes[0].lookup, 0);
+    }
+
     #[test]
     fn non_per_cell_routes_but_rest_compiles() {
         let mut p = Program {
@@ -2323,9 +2418,14 @@ mod tests {
             "<=",
         ];
         let mut glyph_mismatches = 0usize;
+        let mut oracle_routed_deviations = 0usize;
         let mut fonts_on_oracle = 0usize;
         let mut checked_fonts = 0usize;
         let mut total_rule_tests = 0usize;
+        let mut total_prefilter_tests = 0usize;
+        let mut total_stages_checked = 0usize;
+        let mut total_stages_engaged = 0usize;
+        let mut total_rows = 0usize;
         let mut total_cells = 0usize;
         let mut max_tests_per_cell = 0usize;
         for name in font_names {
@@ -2353,6 +2453,77 @@ mod tests {
             let font_ref = FontRef::new(&bytes).unwrap();
             let cmap = font_ref.cmap().unwrap();
             let sub = cmap.best_subtable().unwrap().2;
+            // Oracle-routed ReverseChain subtables (metadata only): used to
+            // separate expected oracle-path deviations from compiled-path
+            // glyph mismatches. Each map holds this subtable's exact
+            // coverage input glyph -> substitute glyph mapping. The resolver
+            // deliberately does not apply these lookups.
+            let routed_reverse: Vec<BTreeMap<u32, u32>> = {
+                use read_fonts::tables::gsub::{ReverseChainSingleSubst, SubstitutionSubtables};
+                use read_fonts::tables::layout::CoverageTable;
+                let mut out = Vec::new();
+                if !model.oracle_routes.is_empty() {
+                    if let Ok(gsub) = font_ref.gsub() {
+                        if let Ok(ll) = gsub.lookup_list() {
+                            for route in &model.oracle_routes {
+                                let Ok(lookup) = ll.lookups().get(usize::from(route.lookup)) else {
+                                    continue;
+                                };
+                                let Ok(SubstitutionSubtables::Reverse(subs)) = lookup.subtables()
+                                else {
+                                    continue;
+                                };
+                                for st in subs.iter() {
+                                    let Ok(ReverseChainSingleSubst::Format1(f)) = st else {
+                                        continue;
+                                    };
+                                    let Ok(cov) = f.coverage() else { continue };
+                                    let mut inputs: Vec<u32> = Vec::new();
+                                    match cov {
+                                        CoverageTable::Format1(c) => {
+                                            for g in c.glyph_array() {
+                                                inputs.push(u32::from(g.get().to_u16()));
+                                            }
+                                        }
+                                        CoverageTable::Format2(c) => {
+                                            for r in c.range_records() {
+                                                for gid in r.start_glyph_id().to_u16()
+                                                    ..=r.end_glyph_id().to_u16()
+                                                {
+                                                    inputs.push(u32::from(gid));
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    let outputs: Vec<u32> = f
+                                        .substitute_glyph_ids()
+                                        .iter()
+                                        .map(|g| u32::from(g.get().to_u16()))
+                                        .collect();
+                                    if inputs.len() != outputs.len() {
+                                        continue;
+                                    }
+                                    let map: BTreeMap<u32, u32> =
+                                        inputs.into_iter().zip(outputs).collect();
+                                    if !map.is_empty() {
+                                        out.push(map);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            let mut font_mismatches = 0usize;
+            let mut font_oracle_deviations = 0usize;
+            let mut font_rule_tests = 0usize;
+            let mut font_cells = 0usize;
+            let mut font_max_tests_per_cell = 0usize;
+            let mut font_stages_checked = 0usize;
+            let mut font_stages_engaged = 0usize;
+            let mut font_rows = 0usize;
             let hfont = harfrust::Font::new(bytes.clone(), 0).expect("harfrust font");
             let shaper = harfrust::ShaperFont::new(&hfont);
             let feats: Vec<Feature> = [
@@ -2380,10 +2551,20 @@ mod tests {
                     let breaks = vec![false; raw_gids.len()];
                     let out = resolver.resolve_row(&raw_gids, &breaks, &mut scratch);
                     total_rule_tests += scratch.stats.rule_tests;
+                    total_prefilter_tests += scratch.stats.prefilter_tests;
+                    total_stages_checked += scratch.stats.stages_checked;
+                    total_stages_engaged += scratch.stats.stages_engaged;
+                    font_rule_tests += scratch.stats.rule_tests;
+                    font_stages_checked += scratch.stats.stages_checked;
+                    font_stages_engaged += scratch.stats.stages_engaged;
+                    font_rows += 1;
+                    total_rows += 1;
+                    font_cells += raw_gids.len();
                     total_cells += raw_gids.len();
                     if !raw_gids.is_empty() {
-                        max_tests_per_cell =
-                            max_tests_per_cell.max(scratch.stats.rule_tests / raw_gids.len());
+                        let tests_per_cell = scratch.stats.rule_tests / raw_gids.len();
+                        max_tests_per_cell = max_tests_per_cell.max(tests_per_cell);
+                        font_max_tests_per_cell = font_max_tests_per_cell.max(tests_per_cell);
                     }
                     out
                 } else {
@@ -2435,35 +2616,188 @@ mod tests {
                         expected[start] = Some(info.glyph_id);
                     }
                 }
-                let diverged = (0..n_chars)
-                    .any(|i| expected[i].is_some_and(|e| e != u32::from(machine_out[i])));
-                if diverged {
-                    glyph_mismatches += 1;
+                let mismatch_positions: Vec<usize> = (0..n_chars)
+                    .filter(|&i| expected[i].is_some_and(|e| e != u32::from(machine_out[i])))
+                    .collect();
+                if !mismatch_positions.is_empty() {
+                    // A mismatch is an oracle-path deviation only when one
+                    // oracle-routed ReverseChain subtable maps the raw input
+                    // glyph at every mismatching position to that position's
+                    // expected harfrust glyph. Anything else stays a
+                    // compiled-path glyph mismatch.
+                    let oracle_explained = routed_reverse.iter().any(|map| {
+                        mismatch_positions.iter().all(|&i| {
+                            expected[i]
+                                .is_some_and(|e| map.get(&u32::from(raw_gids[i])) == Some(&e))
+                        })
+                    });
+                    if oracle_explained {
+                        oracle_routed_deviations += 1;
+                        font_oracle_deviations += 1;
+                        eprintln!(
+                            "ORACLE-DEVIATION {path:?} {text:?}: machine={machine_out:?} harfrust={expected:?} positions={mismatch_positions:?} (ReverseChain routed)"
+                        );
+                    } else {
+                        glyph_mismatches += 1;
+                        font_mismatches += 1;
+                        eprintln!(
+                            "DIVERGE {path:?} {text:?}: machine={machine_out:?} harfrust={:?} clusters={:?}",
+                            expected,
+                            infos.iter().map(|i| i.cluster).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+            if let Some(resolver) = model.resolver.as_ref() {
+                for (label, ch) in [("eq", '='), ("dash", '-')] {
+                    let raw_gids: Vec<u16> = (0..200)
+                        .map(|_| {
+                            sub.map_codepoint(u32::from(ch))
+                                .and_then(|g| u16::try_from(g.to_u32()).ok())
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    let breaks = vec![false; raw_gids.len()];
+                    let _ = resolver.resolve_row(&raw_gids, &breaks, &mut scratch);
+                    let checked = scratch.stats.stages_checked;
+                    let engaged = scratch.stats.stages_engaged;
+                    let rule_tests_per_cell =
+                        scratch.stats.rule_tests as f64 / raw_gids.len() as f64;
                     eprintln!(
-                        "DIVERGE {path:?} {text:?}: machine={machine_out:?} harfrust={:?} clusters={:?}",
-                        expected,
-                        infos.iter().map(|i| i.cluster).collect::<Vec<_>>()
+                        "FULLROW {name} {label} len={} stages_checked={checked} stages_engaged={engaged} \
+                         prefilter_hit_rate={:.4} rule_tests={} prefilter_tests={} \
+                         mean_rule_tests_per_cell={rule_tests_per_cell:.2} \
+                         max_rule_tests_per_cell={rule_tests_per_cell:.2} exhausted={}",
+                        raw_gids.len(),
+                        if checked > 0 {
+                            engaged as f64 / checked as f64
+                        } else {
+                            0.0
+                        },
+                        scratch.stats.rule_tests,
+                        scratch.stats.prefilter_tests,
+                        scratch.stats.exhausted,
                     );
                 }
             }
+            eprintln!(
+                "FONT {name}: glyph_mismatches={font_mismatches} oracle_routed_deviations={font_oracle_deviations} \
+                 oracle_routed_lookups={} \
+                 mean_rule_tests_per_cell={:.2} max_rule_tests_per_cell={font_max_tests_per_cell} \
+                 stages_engaged_per_row={:.2} prefilter_hit_rate={:.4}",
+                model.oracle_routes.len(),
+                if font_cells > 0 {
+                    font_rule_tests as f64 / font_cells as f64
+                } else {
+                    0.0
+                },
+                if font_rows > 0 {
+                    font_stages_engaged as f64 / font_rows as f64
+                } else {
+                    0.0
+                },
+                if font_stages_checked > 0 {
+                    font_stages_engaged as f64 / font_stages_checked as f64
+                } else {
+                    0.0
+                },
+            );
         }
         assert!(
             checked_fonts >= 1,
             "RLIGFONT_CORPUS contained none of the corpus fonts"
         );
         eprintln!(
-            "differential: glyph_mismatches={glyph_mismatches} fonts_on_oracle={fonts_on_oracle} \
-             mean_rule_tests_per_cell={:.2} max_rule_tests_per_cell={max_tests_per_cell}",
+            "differential: glyph_mismatches={glyph_mismatches} oracle_routed_deviations={oracle_routed_deviations} \
+             fonts_on_oracle={fonts_on_oracle} \
+             mean_rule_tests_per_cell={:.2} max_rule_tests_per_cell={max_tests_per_cell} \
+             mean_prefilter_tests_per_cell={:.2} stages_engaged_per_row={:.2} prefilter_hit_rate={:.4}",
             if total_cells > 0 {
                 total_rule_tests as f64 / total_cells as f64
             } else {
                 0.0
-            }
+            },
+            if total_cells > 0 {
+                total_prefilter_tests as f64 / total_cells as f64
+            } else {
+                0.0
+            },
+            if total_rows > 0 {
+                total_stages_engaged as f64 / total_rows as f64
+            } else {
+                0.0
+            },
+            if total_stages_checked > 0 {
+                total_stages_engaged as f64 / total_stages_checked as f64
+            } else {
+                0.0
+            },
         );
         assert_eq!(
-            glyph_mismatches, 0,
-            "{glyph_mismatches} harfrust glyph mismatches (see stderr)"
+            fonts_on_oracle, 0,
+            "{fonts_on_oracle} corpus fonts had no resolver/table path (see stderr)"
         );
+        assert_eq!(
+            glyph_mismatches + oracle_routed_deviations,
+            0,
+            "{glyph_mismatches} compiled-path mismatches + {oracle_routed_deviations} oracle-routed deviations (see stderr)"
+        );
+    }
+
+    /// Real-font orientation proof for GSUB type 8 (in addition to the
+    /// asymmetric synthetic fixture): Iosevka's reverse-chain cascade on
+    /// `----->` and `=====>` must substitute positions 0..=2 to the
+    /// expected cascade glyphs 36605 / 36763. A flipped backtrack /
+    /// lookahead orientation fails this check on the real font.
+    #[cfg(not(miri))]
+    #[test]
+    fn iosevka_reverse_chain_cascade_proof() {
+        let Some(corpus) = corpus_dir() else {
+            eprintln!("skipping: set RLIGFONT_CORPUS");
+            return;
+        };
+        let mut roots = vec![corpus.clone()];
+        if let Ok(entries) = std::fs::read_dir(&corpus) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        let Some(path) = roots
+            .iter()
+            .map(|root| root.join("Iosevka-Regular.ttf"))
+            .find(|p| p.is_file())
+        else {
+            eprintln!("skipping: Iosevka-Regular.ttf not in corpus");
+            return;
+        };
+        use read_fonts::{FontRef, TableProvider};
+        let bytes = std::fs::read(&path).unwrap();
+        let model = compile_font(&bytes).unwrap();
+        let resolver = model.resolver.as_ref().expect("Iosevka resolver present");
+        let font_ref = FontRef::new(&bytes).unwrap();
+        let cmap = font_ref.cmap().unwrap();
+        let sub = cmap.best_subtable().unwrap().2;
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        for (text, expected) in [("----->", 36605u16), ("=====>", 36763u16)] {
+            let raw_gids: Vec<u16> = text
+                .chars()
+                .map(|ch| {
+                    sub.map_codepoint(u32::from(ch))
+                        .and_then(|g| u16::try_from(g.to_u32()).ok())
+                        .unwrap_or(0)
+                })
+                .collect();
+            let breaks = vec![false; raw_gids.len()];
+            let out = resolver.resolve_row(&raw_gids, &breaks, &mut scratch);
+            assert_eq!(
+                &out[..3],
+                &[expected, expected, expected],
+                "Iosevka {text:?} cascade positions 0..=2 (full output {out:?})"
+            );
+        }
     }
 
     #[test]

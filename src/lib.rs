@@ -76,7 +76,7 @@ pub enum CompileError {
     /// truncated tables, invalid format word, ...).
     ReadFonts(String),
     /// A subtable format outside the accepted capability boundary
-    /// (Single 1|2, Chain/Sequence 1|2|3, Coverage/ClassDef 1|2).
+    /// (Single 1|2, ReverseChain 1, Chain/Sequence 1|2|3, Coverage/ClassDef 1|2).
     UnsupportedFormat {
         what: &'static str,
         format: u16,

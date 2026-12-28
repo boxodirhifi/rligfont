@@ -10,34 +10,168 @@ Mealy transducer at load; resolve per-cell glyph alternates at draw time with
 an O(1) step. No hot-path shaper, no grid rewrite. Target: Alacritty.
 Standalone Rust crate first; integration later.
 
-## Current state — 2026-12-24 (Phase 1c)
+## Current state — 2026-12-27 (Phase 1c ReverseChain type 8 complete)
 - Phase 1 COMPLETE: all modules built (`extract`/`ir`/`dag`/`classes`/
-  `moore`/`compile`/`machine`/`lib`), 40 tests passing, zero warnings.
-- Files: `endgoal.txt` (v3.3), `agent.md`, `Cargo.toml`, `src/*.rs`,
-  `examples/probe.rs` (Phase 0 section + compiled-model section).
-- `read-fonts = "=0.47.0"` pinned. No other deps (smallvec/arraydeque
-  turned out unnecessary). No git repo yet.
-- Phase 1b: pattern-state builder10 in compile.rs (combined-pattern
-  AC subset over raw stream + harvest queue + decision frontier +
-  cap-driven reach-retry routing). ALL corpus fonts reach
-  Tier::Transducer under cap (regression test
-  compile::tests::corpus_fonts_reach_transducer). Upstream fonts in
-  ~/.local/share/fonts/upstream/: FiraCode 6.2, JetBrainsMono 2.304,
-  Monaspace Neon 1.400, Iosevka 34.9.2 (TTC carved to TTF).
-  Lookup 260 (multiple) exists in UPSTREAM Fira too — not an NF
-  patcher artifact (GSUB identical; only num_glyphs differs).
-  Deviations: backtrack matched over raw stream (not post-substitution
-  effective stream — bt-alternate self-feed patterns are trie-resident
-  but unreachable from raw input); high-reach lookups routed Oracle by
-  retry cap when needed; seq>0 / anchor-unreachable / non-constant
-  record outputs routed Oracle per-lookup. Tooling: fmt/clippy/test/
-  audit/deny/miri green (justfile added); udeps not run (install
-  aborted by user) — dependency tree is read-fonts only by inspection.
-- Synthetic-font fixture builder lives in extract.rs tests (13 tests:
-  every ISO reject arm, type-7 unwrap accept/reject, malformed offset,
-  all accepted formats). IR-level tests cover caps, fuel, call cycle,
-  non-per-cell routing, guard backtrack ordering, self-feed data-flow,
-  deep iterative Tarjan (65k chain).
+  `moore`/`compile`/`machine`/`resolver`/`lib`), 51 tests passing, zero
+  warnings. Files: `ENDGOAL.txt` (v3.3), `agent.md`, `Cargo.toml`,
+  `src/*.rs`, `examples/probe.rs`, `examples/bench.rs`.
+- Resolver: accepted per-stage two-pass representation kept. `prev` = stage
+  k-1 output; per-stage plan prefilter input coverage over `prev`; per-stage
+  AC harvest over `prev` (own + nested contextual rules); copy `prev` to
+  `cur`; contextual stages walk left-to-right with per-stage hist over
+  `cur[0..i]`, first-match-wins, empty-action guards block, deferred writes
+  directly into `cur[i+seq]`, advance hist with `cur[i]`; swap buffers.
+  Breaks reset hist/skip and discard cross-break deferred writes. Nested
+  contextual backtrack is recomputed at the target position from current
+  `cur` using the stage hist base. Budget includes prefilter work; row
+  exhaustion still returns the plain row and logs once. Hardening preserved:
+  caps on rules/predicates/stage-AC nodes, fuel charged per stage plan
+  symbol/scan, checked u16 conversions, BTreeMap/BTreeSet for font-derived
+  keys. `machine.rs` and retained table path unchanged.
+- GSUB type 8 (`ReverseChainSingleSubst` Format1) implemented as a resolver
+  stage:
+  - IR: `LookupBody::Reverse(Vec<ReverseSubtable>)`; `ReverseSubtable` has
+    `input_coverage`, `backtrack_coverages`, `lookahead_coverages`,
+    `substitutes` (indexed by `Coverage::index`). Removed from `NonPerCell`;
+    Multiple/Alternate/Ligature remain routed Oracle unchanged.
+  - Extraction rejects Format2 with typed
+    `UnsupportedFormat { what: "reverse-chain-single", format: 2, lookup }`;
+    checks context cap (`1 + bt + la <= MAX_CONTEXT`) before allocating;
+    rejects declared/glyph-count/population/substitute mismatches with typed
+    `ReadFonts` errors. `Coverage::index` uses checked arithmetic.
+  - Confirmed orientation (flipped after real differential initially failed
+    with the opposite assumption; matches harfrust
+    `ReverseChainSubst1::apply`, `match_backtrack` leftward and
+    `match_lookahead` from `idx+1` rightward):
+    - full pass right-to-left (`i` from `n-1` down to `0`);
+    - logical **backtrack** coverages are nearest-first to the **left** in
+      `prev[i-1-j]` (not yet processed by this stage), with break check at
+      `pos+1`;
+    - logical **lookahead** coverages are nearest-first to the **right** in
+      `cur[i+1+j]` (already processed/rewritten by this stage), with break
+      check at `pos` and `pos < n`;
+    - full match writes `cur[i] = substitutes[input_coverage.index(prev[i])]`;
+      out-of-row/bracket no match; substitute index bounds-checked by
+      validation and runtime `get` (no panic);
+    - first matching subtable wins; no SequenceLookupRecord/nested/deferred/
+      empty-action form; nested reverse target returns `NoMatch`;
+    - no mirrored AC; direct matching only and bounded by `MAX_CONTEXT`;
+      reverse stages do not use forward bt-AC hist. Direction is selected by
+      lookup type 8, not `RIGHT_TO_LEFT` flag 0x01; flags 0x02
+      (`IGNORE_BASE_GLYPHS`) and 0x04 (`IGNORE_LIGATURES`) still route Oracle.
+  - Independent orientation proofs (both pass):
+    - synthetic `extract::tests::reverse_chain_single_asymmetric_context_orientation`:
+      row `[20,10,30]` -> `[20,100,30]`; mirrored `[30,10,20]` unchanged;
+    - real `compile::tests::iosevka_reverse_chain_cascade_proof`:
+      Iosevka `----->` positions 0..=2 -> `36605`, `=====>` positions 0..=2
+      -> `36763`; full differential has no Iosevka divergence.
+    - Additional synthetic tests: right-to-left cascade/subtables
+      (`[10,20]` -> `[100,30]`), first matching subtable wins with context
+      fallback, reject format2/bad counts/cap, RTL flag does not route while
+      skip flags do, IR validation typed errors.
+- Verified `read-fonts =0.47.0` API accessors (exact pinned crate):
+  - `src/tables/gsub.rs:126`: `SubstitutionSubtables::Reverse(SubSubtables<'a, ReverseChainSingleSubst<'a>>)`;
+    extension auto-unwrapped by `lookup.subtables()` (generated extension
+    arm `ExtensionSubtable::Reverse` at `generated/generated_gsub.rs:1519`).
+  - `generated/generated_gsub.rs:3140`: `pub enum ReverseChainSingleSubst<'a>`
+    (`Format1`, `Format2`).
+  - Format1 `ReverseChainSingleSubstFormat1`: `subst_format()` :1629,
+    `coverage_offset()` :1635, `coverage()` :1640,
+    `backtrack_glyph_count()` :1646, `backtrack_coverage_offsets()` :1652,
+    `backtrack_coverages()` :1661, `lookahead_glyph_count()` :1668,
+    `lookahead_coverage_offsets()` :1678, `lookahead_coverages()` :1687,
+    `glyph_count()` :1694, `substitute_glyph_ids()` :1703 (returns
+    `&[BigEndian<GlyphId16>]`, ordered by Coverage index).
+- Differential (6 corpus fonts, 30 strings; harfrust calt/liga/clig/rlig on,
+  kern/locl off, merged clusters skipped explicitly). Strict gate:
+  `assert_eq!(glyph_mismatches + oracle_routed_deviations, 0)` and
+  `assert_eq!(fonts_on_oracle, 0)` (separate diagnostics kept; a font with
+  no machine/resolver counts as on Oracle and fails the test until a runtime
+  oracle exists). Current output: `glyph_mismatches=0
+  oracle_routed_deviations=0 fonts_on_oracle=0
+  mean_rule_tests_per_cell=171.72 max_rule_tests_per_cell=643
+  mean_prefilter_tests_per_cell=145.02 stages_engaged_per_row=18.05
+  prefilter_hit_rate=0.1973`.
+- Per-font differential results (all `glyph_mismatches=0`,
+  `oracle_routed_deviations=0`, `fonts_on_oracle=0`):
+  - FiraCodeNerdFontMono-Regular.ttf: oracle_routed_lookups=1,
+    mean_rule_tests_per_cell=214.18, max=374, stages_engaged_per_row=21.93,
+    prefilter_hit_rate=0.2193.
+  - CascadiaCodeNF-Regular.otf: routed_lookups=0, mean=213.80, max=359,
+    engaged=25.07, hit=0.2218.
+  - FiraCode-Regular.ttf: routed_lookups=1, mean=214.18, max=374,
+    engaged=21.93, hit=0.2193.
+  - JetBrainsMono-Regular.ttf: routed_lookups=0, mean=310.18, max=643,
+    engaged=32.03, hit=0.2080.
+  - MonaspaceNeon-Regular.otf: routed_lookups=2, mean=4.77, max=31,
+    engaged=1.17, hit=0.0617.
+  - Iosevka-Regular.ttf: routed_lookups=0 (was 6 reverse-chain lookups
+    46,61,72,83,88,93), mean=73.24, max=165, engaged=6.17, hit=0.0980.
+- Full 200-cell rows after reverse implementation (all `exhausted=false`,
+  engaged/checked, hit rate, rule_tests, prefilter_tests, rule_tests/cell):
+  - `=` FiraCodeNF 13/100 0.1300 22056 30422 110.28; Cascadia 20/113 0.1770
+    27440 34030 137.20; FiraCode 13/100 0.1300 22056 30423 110.28; JetBrains
+    35/154 0.2273 59189 44049 295.94; Monaspace 0/19 0.0000 0 4400 0.00;
+    Iosevka 5/63 0.0794 11582 19405 57.91.
+  - `-` FiraCodeNF 5/100 0.0500 7628 33807 38.14; Cascadia 7/113 0.0619 10227
+    39610 51.13; FiraCode 5/100 0.0500 7628 33807 38.14; JetBrains 27/154
+    0.1753 46577 46834 232.88; Monaspace 0/19 0.0000 0 4400 0.00; Iosevka
+    5/63 0.0794 9985 20405 49.92.
+- Baseline 36 -> 44 explanation and exact current corpus:
+  - Current six-file corpus baseline BEFORE reverse-chain implementation was
+    44 glyph mismatches, with per-font counts FiraCodeNerdFontMono 5,
+    CascadiaCodeNF 8, FiraCode 5, JetBrainsMono 11, MonaspaceNeon 0,
+    Iosevka 15 (sum 44).
+  - The earlier reported 36 baseline and its different per-font split
+    (Fira 6, Iosevka ~19, Monaspace 1) came from a different corpus
+    set/version selection; repository history contains no record of 36 and
+    no old corpus snapshot, so the old exact bytes cannot be reconstructed.
+    The current exact corpus is the six files below (symlinked under
+    `RLIGFONT_CORPUS=/tmp/opencode/corpus`):
+    - `FiraCodeNerdFontMono-Regular.ttf` <- `~/.local/share/fonts/FiraCode/FiraCodeNerdFontMono-Regular.ttf`
+      sha256 `25e08bcd4ce0273c388458fc07b01fa2216fc7e867d37f997482803312764e5d`
+    - `CascadiaCodeNF-Regular.otf` <- `/usr/share/fonts/cascadia-code-nf-fonts/CascadiaCodeNF-Regular.otf`
+      sha256 `cb55c7fc28a43cdc4a83fe88843eca7742958053c90b7587e8053826da954466`
+    - `FiraCode-Regular.ttf` <- `~/.local/share/fonts/upstream/FiraCode-Regular.ttf`
+      sha256 `5992ab9640e2df491b2f609467b1de60e8bc39b2c28db184342a0592d98f6117`
+    - `JetBrainsMono-Regular.ttf` <- `~/.local/share/fonts/upstream/JetBrainsMono-Regular.ttf`
+      sha256 `a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f`
+    - `MonaspaceNeon-Regular.otf` <- `~/.local/share/fonts/upstream/MonaspaceNeon-Regular.otf`
+      sha256 `0daf2cd6cbd780b1a9426cb25c17e80f22844051f988a5133ad54b2751b0b8af`
+    - `Iosevka-Regular.ttf` <- `~/.local/share/fonts/upstream/Iosevka-Regular.ttf`
+      sha256 `9e3983da5a3846956801d63c780fb3aaea89234ae11b7522a49ac6dc2f1b8f03`
+  - No remaining differential deviation strings; the three non-Iosevka
+    oracle_routed_lookups (FiraCodeNF 1, FiraCode 1, Monaspace 2) are
+    non-per-cell lookups (Multiple/Alternate/Ligature), not type 8.
+- Synthetic fixtures retained/extended: nested contextual-record backtrack
+  propagation positive/negative, reverse orientation/cascade/subtable tests,
+  reject arms and typed-error/cap tests; existing IR/hardening tests intact.
+- Upstream fonts in ~/.local/share/fonts/upstream/: FiraCode 6.2,
+  JetBrainsMono 2.304, Monaspace Neon 1.400, Iosevka 34.9.2 (TTC carved to
+  TTF). Corpus/NF facts from Phase 0/1b retained below (lookup 260 multiple
+  in upstream Fira too; GSUB identical to NF, only num_glyphs differs).
+- Release-only benchmark: `examples/bench.rs` (run `RLIGFONT_CORPUS=... cargo
+  run --release --example bench`; debug build exits with message). Single
+  threaded, resolver time only, 50x200 = 10,000 cells, 5 warmup frames + 100
+  timed iterations, `std::time::Instant`, median/p99; workloads `=` (200x50),
+  `-` (200x50), `code` (ASCII-normalized first 10k chars of `src/compile.rs`,
+  200x50). Allocation probe uses a counting global allocator after warmup and
+  asserts reusable `prev`/`cur` row-buffer capacities do not grow; reports
+  allocations per `resolve_row` (currently large for engaged contextual
+  stages: e.g. Fira `=` 13812/resolve, Cascadia `=` 20819, Iosevka `=` 4396,
+  Monaspace `=` 1.00; measured, not optimized). Harfrust measured separately
+  with one cached `ShapePlan` per font and reused `Buffer`; report
+  resolver:harfrust ratios explicitly state plan cached. CPU: `AMD Ryzen 5
+  7535HS with Radeon Graphics`. Latest run: all workloads/fonts FAIL both
+  120Hz (8.33ms) and 60Hz (16.67ms) except MonaspaceNeon `=`/`-` (0.88/0.87ms
+  median, PASS both). JetBrains `code` exhausts row work budget on 6 of 50
+  rows/frame (user-visible log once: `rligfont: row work budget exhausted;
+  rendering row plainly`); guard returns plain rows. No optimization done.
+- Tooling: cargo fmt --check, clippy -D warnings, cargo test --all (51 tests
+  with RLIGFONT_CORPUS, including corpus+differential), cargo audit, cargo
+  deny check, cargo +nightly miri test (2 known deep tests skipped) all green
+  (final gates re-run 2026-12-27). `just` binary is absent in this
+  environment, so recipe commands were run individually.
 
 ## Verified facts (Phase 0, against the pinned crate)
 - read-fonts 0.47.0, published 2026-11-10, MSRV 1.85. Toolchain 1.100.1.
@@ -83,6 +217,8 @@ corrected in endgoal.txt v3.3 §1b/§3b. Do not revert them:
 - Reset state at every visual row boundary incl. WRAPLINE.
 - Backtrack stored NEAREST-FIRST, as-is. DO NOT REVERSE.
 - Type 5 SequenceContext formats 1-3 are IN SCOPE (Cascadia).
+- Type 8 ReverseChainSingleSubst Format1 is IN SCOPE as a reverse resolver
+  stage (confirmed logical left-backtrack / right-lookahead).
 - Security first-class: compiler = DoS boundary, rasterizer = RCE boundary.
   Caps + fuel + iterative graphs + fuzz gate. Default OFF until gate passes.
 
@@ -97,8 +233,9 @@ Decisions already locked in Phase 1 (do not re-litigate):
 - Seeds = calt/liga/clig/rlig + required feature (ccmp excluded: it would
   rewrite base glyphs the terminal must render).
 - IGNORE_MARKS / USE_MARK_FILTERING_SET compile as identity on the
-  mark-free base stream; RTL / IGNORE_BASE / IGNORE_LIGATURES route Oracle.
-- Nested contextual records route the referencing lookup to Oracle.
+  mark-free base stream; IGNORE_BASE / IGNORE_LIGATURES route Oracle.
+- ReverseChain type 8 uses resolver type-selected direction (not the RTL
+  flag bit 0x01).
 - Fuel is charged per rule/record/glyph/transition/refinement-state
   (op abstraction), covering extraction + quotient + Moore + BFS.
 
@@ -126,3 +263,23 @@ Decisions already locked in Phase 1 (do not re-litigate):
   over state cap, Monaspace 1 string, Iosevka 22 strings — gate NOT met;
   exact-semantics BFS enumeration exceeds cap at depth 4 in all builders
   tried, subsets alone 12.6k for Fira).
+- 2026-12-25: Phase 1c resolver correction (commit 2539973 kept): per-stage
+  full passes with per-stage backtrack/harvest/skip frontier; nested
+  contextual backtrack recomputed at target position from current cur; added
+  synthetic nested-record backtrack fixture. Differential baseline in this
+  environment 44 glyph mismatches -> 0 compiled-path mismatches (2 Iosevka
+  `----->`/`=====>` oracle-routed ReverseChain deviations reported separately;
+  Iosevka split (a) 13 fixed, (b) 2 ReverseChain routed, (c) 0 other;
+  Monaspace PATH=/tmp remains 0). Mean rule tests/cell 515.17 -> 171.83, max
+  839 -> 643; prefilter hit rate 19.90%; full-row `=`/`-` work measured (no
+  optimization). SR-2 hardening extended to per-stage plan fuel/caps. All gates
+  green.
+- 2026-12-27: ReverseChainSingleSubst type 8 Format1 implemented as reverse
+  resolver stage; extraction/IR validation/caps and direct coverage matching
+  added; orientation confirmed vs harfrust after real differential proved
+  logical backtrack-left/lookahead-right (synthetic + Iosevka cascade
+  proofs); Iosevka routed lookups 6 -> 0, differential strict gate restored
+  glyph_mismatches=0 + oracle_routed_deviations=0 + fonts_on_oracle=0;
+  baseline 36->44 explained with exact six-font corpus hashes; release-only
+  benchmark added with allocations/harfrust cached-plan ratio; 51 tests and
+  all gates green.
