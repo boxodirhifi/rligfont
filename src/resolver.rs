@@ -416,12 +416,11 @@ impl RowResolver {
 
         for (k, plan) in self.plans.iter().enumerate() {
             scratch.stats.stages_checked += 1;
-            let positions: Vec<usize>;
-            if use_index {
+            let positions: Vec<usize> = if use_index {
                 if scratch.stage_cand[k].is_empty() {
                     continue;
                 }
-                positions = std::mem::take(&mut scratch.stage_cand[k]);
+                std::mem::take(&mut scratch.stage_cand[k])
             } else {
                 if !plan.has_candidates {
                     continue;
@@ -439,8 +438,8 @@ impl RowResolver {
                 if scratch.cand_positions.is_empty() {
                     continue;
                 }
-                positions = std::mem::take(&mut scratch.cand_positions);
-            }
+                std::mem::take(&mut scratch.cand_positions)
+            };
             scratch.stats.stages_engaged += 1;
             scratch.cur.clear();
             scratch.cur.extend_from_slice(&scratch.prev);
