@@ -100,7 +100,7 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
             }
             if let Some(m) = &model.machine {
                 println!(
-                    "machine: {} states, {} classes (+pad), class_of table {} gids",
+                    "machine: {} states, {} symbols (+pad), class_of table {} gids",
                     m.n_states(),
                     m.n_classes(),
                     s.num_glyphs

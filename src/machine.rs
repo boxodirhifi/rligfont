@@ -24,11 +24,13 @@ pub struct Machine {
     next: Vec<u16>,
     /// Flat row-major outputs, same layout.
     out: Vec<u16>,
-    /// Number of real glyph classes (excluding the pad column).
+    /// Number of real alphabet symbols (excluding the pad column).
+    /// For compact machines built by `compile`, symbols are minimized
+    /// raw-symbol ids and `class_of` maps gid -> symbol id directly.
     n_classes: u16,
     n_states: u16,
-    /// gid -> class table, length == num_glyphs (load-time array; the
-    /// runtime caller does one index to feed `step`).
+    /// gid -> class/symbol table, length == num_glyphs (load-time
+    /// array; the runtime caller does one index to feed `step`).
     class_of: Vec<u16>,
 }
 
@@ -94,6 +96,12 @@ impl Machine {
 
     pub fn n_classes(&self) -> u16 {
         self.n_classes
+    }
+
+    /// Total bytes of the flat tables (transitions + outputs +
+    /// gid lookup), for size reporting/compaction checks.
+    pub fn table_bytes(&self) -> usize {
+        (self.next.len() + self.out.len() + self.class_of.len()) * core::mem::size_of::<u16>()
     }
 
     /// Alphabet symbol for padding at row end / break: flushes the

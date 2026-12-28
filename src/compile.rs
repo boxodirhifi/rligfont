@@ -1763,10 +1763,6 @@ fn compile_inner(
     // also serves as a comparison path). Guard policy (3b): never
     // route out a veto to fit a budget; cap excess bails this path to
     // the resolver below, never to a gutted machine.
-    let n_classes = quotient_opt
-        .as_ref()
-        .map_or(0, |q| usize::from(q.n_classes));
-    let alphabet = n_classes + 1;
     let mut table_machine: Option<Machine> = None;
     let mut table_reason = quotient_reason;
     if let Some(quotient) = quotient_opt {
@@ -1806,27 +1802,19 @@ fn compile_inner(
                         fuel,
                     ) {
                         Ok((min_next, min_out, _map)) => {
-                            let s_alphabet = usize::from(n_syms) + 1;
-                            let m_states = min_next.len().checked_div(s_alphabet).unwrap_or(0);
-                            let mut exp_next = vec![0u16; m_states * alphabet];
-                            let mut exp_out = vec![0u16; m_states * alphabet];
-                            for st in 0..m_states {
-                                for c in 0..n_classes {
-                                    let src = usize::from(sym_of_class[c]);
-                                    exp_next[st * alphabet + c] = min_next[st * s_alphabet + src];
-                                    exp_out[st * alphabet + c] = min_out[st * s_alphabet + src];
-                                }
-                                exp_next[st * alphabet + n_classes] =
-                                    min_next[st * s_alphabet + usize::from(n_syms)];
-                                exp_out[st * alphabet + n_classes] =
-                                    min_out[st * s_alphabet + usize::from(n_syms)];
-                            }
-                            let m = Machine::new(
-                                exp_next,
-                                exp_out,
-                                quotient.n_classes,
-                                quotient.class_of,
-                            )?;
+                            // Keep the minimized symbol table compact:
+                            // fold the quotient-class -> raw-symbol
+                            // mapping into the gid lookup table instead
+                            // of duplicating identical transition
+                            // columns. `Machine::class_of(gid)` now
+                            // returns a symbol id (pad = n_syms), and
+                            // step outputs are unchanged.
+                            let runtime_class_of: Vec<u16> = quotient
+                                .class_of
+                                .iter()
+                                .map(|&class| sym_of_class[usize::from(class)])
+                                .collect();
+                            let m = Machine::new(min_next, min_out, n_syms, runtime_class_of)?;
                             stats.n_states = usize::from(m.n_states());
                             table_machine = Some(m);
                         }
@@ -2236,6 +2224,86 @@ mod tests {
             vec![65534]
         );
         assert_ne!(65534u16, IDENTITY_GID);
+    }
+
+    /// Audit P1-5: compact machine (minimized symbol table folded
+    /// into the gid lookup) must produce identical outputs to the
+    /// expanded representation — checked here against the resolver
+    /// on synthetic rows via the delay/flush protocol.
+    #[test]
+    fn compact_machine_matches_resolver_synthetic() {
+        // Lookup0: single 10->100, 11->101 (nested target).
+        // Lookup1: anchor 10, input_extra [11], action seq0 -> lookup0.
+        let mut p = Program {
+            num_glyphs: 300,
+            raw_glyphs: vec![10, 11],
+            ..Default::default()
+        };
+        p.lookups = vec![
+            Some(Lookup {
+                index: 0,
+                raw_type: 1,
+                flags: 0,
+                body: LookupBody::Single(vec![vec![(10, 100), (11, 101)]]),
+            }),
+            Some(Lookup {
+                index: 1,
+                raw_type: 6,
+                flags: 0,
+                body: LookupBody::Contextual(vec![vec![Rule {
+                    anchor: cov(10),
+                    input_extra: vec![cov(11)],
+                    backtrack: vec![],
+                    lookahead: vec![],
+                    actions: vec![crate::ir::Action {
+                        sequence_index: 0,
+                        lookup: 0,
+                    }],
+                }]]),
+            }),
+        ];
+        p.feature_lookups = vec![1];
+        let model = compile_program_with_options(
+            p,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m = model.machine.as_ref().expect("compact machine built");
+        let resolver = model.resolver.as_ref().expect("resolver");
+        let delay = model.stats.right_radius;
+        let mut scratch = crate::resolver::ResolverScratch::default();
+        for row in [
+            vec![10u16],
+            vec![11],
+            vec![10, 11],
+            vec![11, 10],
+            vec![10, 11, 10, 11],
+            vec![10, 10, 11],
+        ] {
+            let mut state = m.initial_state();
+            let mut outs = Vec::new();
+            for &g in &row {
+                let (o, ns) = m.step(state, m.class_of(g));
+                outs.push(o);
+                state = ns;
+            }
+            for _ in 0..delay {
+                let (o, ns) = m.step(state, m.pad_class());
+                outs.push(o);
+                state = ns;
+            }
+            let machine_out: Vec<u16> = (0..row.len())
+                .map(|i| {
+                    let o = outs[delay + i];
+                    if o == IDENTITY_GID { row[i] } else { o }
+                })
+                .collect();
+            let plain = resolver.resolve_row(&row, &vec![false; row.len()], &mut scratch);
+            assert_eq!(machine_out, plain, "row {row:?}");
+        }
     }
 
     /// Guard fixture proving NEAREST-FIRST backtrack storage:
