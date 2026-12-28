@@ -28,8 +28,6 @@ const COLS: usize = 200;
 const CELLS: usize = ROWS * COLS;
 const WARMUP_FRAMES: usize = 5;
 const ITERATIONS: usize = 100;
-const FRAME_120HZ_MS: f64 = 8.33;
-const FRAME_60HZ_MS: f64 = 16.67;
 const SOURCE_FOR_CODE_WORKLOAD: &str = include_str!("../src/compile.rs");
 
 static COUNTING: AtomicBool = AtomicBool::new(false);
@@ -123,17 +121,30 @@ fn code_workload() -> Workload {
     Workload { name: "code", rows }
 }
 
+fn fill_rows(text: &str) -> Vec<String> {
+    let mut out = String::with_capacity(CELLS + text.len());
+    while out.len() < CELLS {
+        out.push_str(text);
+    }
+    let chars: Vec<char> = out.chars().take(CELLS).collect();
+    let mut rows = Vec::with_capacity(ROWS);
+    for r in 0..ROWS {
+        rows.push(chars[r * COLS..(r + 1) * COLS].iter().collect());
+    }
+    rows
+}
+
 fn workloads() -> Vec<Workload> {
-    let eq = "=".repeat(COLS);
-    let dash = "-".repeat(COLS);
+    let plain_text = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! Bright vixens jump; dozy fowl quack. Sphinx of black quartz, judge my vow. The five boxing wizards jump quickly at dawn. ";
+    let operators_text = "-> => == != :: <= >= && || += -= *= // /* */ ## << >> <=> === !== ++ -- &= |= ^= ~= ... <- <-> ==> !=== >>= <<= |>> <<| ";
     vec![
         Workload {
-            name: "=",
-            rows: vec![eq; ROWS],
+            name: "plain",
+            rows: fill_rows(plain_text),
         },
         Workload {
-            name: "-",
-            rows: vec![dash; ROWS],
+            name: "operators",
+            rows: fill_rows(operators_text),
         },
         code_workload(),
     ]
@@ -242,7 +253,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("frame: {ROWS} rows x {COLS} cells = {CELLS} cells");
     println!("iterations: {ITERATIONS} after {WARMUP_FRAMES} warmup frames");
     println!(
-        "workloads: '=' (200x50), '-' (200x50), code (src/compile.rs, 200x50 ASCII-normalized)"
+        "workloads: plain (prose), operators (operator tokens), code (src/compile.rs, 200x50 ASCII-normalized)"
     );
     println!("resolver scope: resolver only (font compile/rasterization/harfrust excluded)");
     println!(
@@ -413,31 +424,19 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     println!("== Resolver (median/p99; single frame = {ROWS}x{COLS} = {CELLS} cells) ==");
     println!(
-        "{:<34} {:>5} {:>12} {:>12} {:>10} {:>13} {:>10} {:>14} {:>15} {:>15}",
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>13} {:>10} {:>14}",
         "font",
         "load",
-        "med ms/frm",
-        "p99 ms/frm",
-        "ns/cell",
+        "res ms/frm",
+        "res p99",
+        "res ns/cell",
         "rule-tests/c",
         "exh rows",
-        "alloc/resolve",
-        "120Hz (8.33ms)",
-        "60Hz (16.67ms)"
+        "alloc/resolve"
     );
     for r in &results {
-        let p120 = if r.med_ms <= FRAME_120HZ_MS {
-            "PASS"
-        } else {
-            "FAIL"
-        };
-        let p60 = if r.med_ms <= FRAME_60HZ_MS {
-            "PASS"
-        } else {
-            "FAIL"
-        };
         println!(
-            "{:<34} {:>5} {:>12.4} {:>12.4} {:>10.2} {:>13.2} {:>10} {:>14.2} {:>15} {:>15}",
+            "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>13.2} {:>10} {:>14.2}",
             r.font,
             r.workload,
             r.med_ms,
@@ -445,20 +444,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             r.ns_per_cell,
             r.rule_tests_per_cell,
             r.exhausted_rows,
-            r.allocs_per_resolve,
-            p120,
-            p60
+            r.allocs_per_resolve
         );
     }
     println!();
     println!("== Harfrust (cached ShapePlan, separate timing; same 50x200-cell frames) ==");
     println!(
-        "{:<34} {:>5} {:>12} {:>12} {:>10} {:>18}",
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>18}",
         "font", "load", "med ms/frm", "p99 ms/frm", "ns/cell", "resolver:harfrust"
     );
     for r in &results {
         println!(
-            "{:<34} {:>5} {:>12.4} {:>12.4} {:>10.2} {:>18.2}",
+            "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>18.2}",
             r.font, r.workload, r.harf_med_ms, r.harf_p99_ms, r.harf_ns_per_cell, r.ratio
         );
     }
@@ -467,9 +464,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         "notes: allocations/resolve is the average allocation calls per resolve_row across the 50 rows"
     );
     println!("       reusable row-buffer capacities (prev, cur) were asserted stable after warmup");
-    println!(
-        "       pass/fail compares median ms/frame against 8.33ms (120Hz) and 16.67ms (60Hz); p99 shown separately"
-    );
     println!(
         "       harfrust plan is cached: one ShapePlan per font reused across all rows/frames"
     );

@@ -19,6 +19,10 @@ pub mod machine;
 pub mod moore;
 pub mod resolver;
 
+/// Pre-rewrite resolver kept test-only as the equivalence reference.
+#[cfg(test)]
+pub(crate) mod resolver_old;
+
 pub use compile::{CompiledModel, ModelStats, OracleRoute, compile_font, compile_program};
 pub use machine::Machine;
 pub use resolver::{ResolveStats, ResolverScratch, RowResolver};

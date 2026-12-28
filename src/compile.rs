@@ -77,6 +77,10 @@ pub struct CompiledModel {
     pub machine: Option<Machine>,
     /// Two-pass row resolver (primary resolution path when present).
     pub resolver: Option<crate::resolver::RowResolver>,
+    /// Test-only reference: pre-rewrite resolver built with the same
+    /// eligibility/stages, for output-equivalence tests.
+    #[cfg(test)]
+    pub old_resolver: Option<crate::resolver_old::RowResolver>,
     pub stats: ModelStats,
     pub oracle_routes: Vec<OracleRoute>,
 }
@@ -104,6 +108,8 @@ fn disabled_model(reason: String, stats: ModelStats, routes: Vec<OracleRoute>) -
         tier: Tier::Disabled,
         machine: None,
         resolver: None,
+        #[cfg(test)]
+        old_resolver: None,
         stats,
         oracle_routes: routes,
     }
@@ -1716,6 +1722,20 @@ fn compile_inner(
         Err(e) => return Err(e),
     }
 
+    // Test-only: build the pre-rewrite reference resolver with the
+    // same eligibility and stages for equivalence testing.
+    #[cfg(test)]
+    let old_resolver: Option<crate::resolver_old::RowResolver> = match &resolver {
+        Some(_) => crate::resolver_old::build_resolver(
+            &program,
+            &resolver_compiled,
+            &resolver_stages,
+            &mut Fuel::new(crate::COMPILE_FUEL),
+        )
+        .ok(),
+        None => None,
+    };
+
     stats.compiled_lookups = stages.len();
     if resolver.is_some() || table_machine.is_some() {
         if resolver.is_some() {
@@ -1731,6 +1751,8 @@ fn compile_inner(
             tier: Tier::Transducer,
             machine: table_machine,
             resolver,
+            #[cfg(test)]
+            old_resolver,
             stats,
             oracle_routes: routes,
         });
@@ -1742,6 +1764,8 @@ fn compile_inner(
         tier: Tier::Oracle,
         machine: None,
         resolver: None,
+        #[cfg(test)]
+        old_resolver: None,
         stats,
         oracle_routes: routes,
     };
@@ -2798,6 +2822,195 @@ mod tests {
                 "Iosevka {text:?} cascade positions 0..=2 (full output {out:?})"
             );
         }
+    }
+
+    /// Equivalence gate for the rewritten resolver inner loop: new
+    /// resolver output must be byte-identical to the pre-rewrite
+    /// resolver (kept test-only in `crate::resolver_old`) on 5,000+
+    /// real lines (repo sources/docs), random symbol strings, and
+    /// differential strings for every corpus font, including a
+    /// breaks-injected variant on a subset of rows. Rows where the
+    /// old resolver exhausts its SR-3 work budget (renders plain by
+    /// guard design) are counted and exempted — identity is asserted
+    /// on every in-budget row.
+    #[cfg(not(miri))]
+    #[test]
+    fn new_resolver_matches_old_resolver_on_corpus() {
+        use read_fonts::{FontRef, TableProvider};
+        let Some(corpus) = corpus_dir() else {
+            eprintln!("skipping: set RLIGFONT_CORPUS");
+            return;
+        };
+        let font_names = [
+            "FiraCodeNerdFontMono-Regular.ttf",
+            "CascadiaCodeNF-Regular.otf",
+            "FiraCode-Regular.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "MonaspaceNeon-Regular.otf",
+            "Iosevka-Regular.ttf",
+        ];
+        let mut roots = vec![corpus.clone()];
+        if let Ok(entries) = std::fs::read_dir(&corpus) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        // Real lines: repo sources/docs (well over 5,000 lines).
+        let mut texts: Vec<String> = Vec::new();
+        for path in [
+            "src/compile.rs",
+            "src/resolver.rs",
+            "src/resolver_old.rs",
+            "src/extract.rs",
+            "src/classes.rs",
+            "src/machine.rs",
+            "src/moore.rs",
+            "src/dag.rs",
+            "src/ir.rs",
+            "src/lib.rs",
+            "README.md",
+            "agent.md",
+            "ENDGOAL.txt",
+        ] {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                for line in content.lines() {
+                    if !line.is_empty() {
+                        texts.push(line.to_string());
+                    }
+                }
+            }
+        }
+        // Cap real lines (still >5,000 compared rows per font with
+        // random strings and break variants) to keep debug runtime sane.
+        texts.truncate(5200);
+        let real_lines = texts.len();
+        // Random symbol strings (deterministic LCG).
+        let alphabet: Vec<char> = "-=<>!/*+#:&|%_~^.,;(){}[]?@$\\`'\"abcxyzABCXYZ0123 "
+            .chars()
+            .collect();
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let next = |state: &mut u64| -> usize {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*state >> 33) as usize
+        };
+        for _ in 0..300 {
+            let len = 1 + next(&mut state) % 64;
+            let text: String = (0..len)
+                .map(|_| alphabet[next(&mut state) % alphabet.len()])
+                .collect();
+            texts.push(text);
+        }
+        for t in [
+            "<----->",
+            "----->",
+            "=====>",
+            "<-->",
+            "->>",
+            "PATH=/",
+            "PATH=/tmp",
+            "[-->",
+            "[==>",
+            "(?<===",
+            "!!!!",
+            ">>>>",
+            "->",
+            "-->",
+            "===",
+            "=>",
+            "a->b",
+            "x====y",
+            "----",
+            "====",
+            "lint",
+            "mwm",
+            "!-",
+            "&&",
+            "||",
+            "<=>",
+            "==>",
+            "<-",
+            "<=",
+        ] {
+            texts.push(t.to_string());
+        }
+
+        let mut checked_fonts = 0usize;
+        let mut total_compared = 0usize;
+        for name in font_names {
+            let Some(path) = roots
+                .iter()
+                .map(|root| root.join(name))
+                .find(|p| p.is_file())
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            checked_fonts += 1;
+            let model = compile_font(&bytes).unwrap();
+            let resolver = model.resolver.as_ref().expect("resolver present");
+            let old = model.old_resolver.as_ref().expect("old resolver present");
+            let font_ref = FontRef::new(&bytes).unwrap();
+            let cmap = font_ref.cmap().unwrap();
+            let sub = cmap.best_subtable().unwrap().2;
+            let to_gids = |text: &str| -> Vec<u16> {
+                text.chars()
+                    .map(|ch| {
+                        let ch = if ch.is_ascii_graphic() || ch == ' ' {
+                            ch
+                        } else {
+                            '?'
+                        };
+                        sub.map_codepoint(u32::from(ch))
+                            .and_then(|g| u16::try_from(g.to_u32()).ok())
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            };
+            let mut scratch = crate::resolver::ResolverScratch::default();
+            let mut old_scratch = crate::resolver_old::ResolverScratch::default();
+            let mut compared = 0usize;
+            let mut exhausted_old = 0usize;
+            for (row_idx, text) in texts.iter().enumerate() {
+                let gids = to_gids(text);
+                let mut break_variants = vec![vec![false; gids.len()]];
+                if row_idx % 25 == 0 {
+                    break_variants.push((0..gids.len()).map(|i| i % 7 == 3).collect());
+                }
+                for breaks in break_variants {
+                    let new_out = resolver.resolve_row(&gids, &breaks, &mut scratch);
+                    let old_out = old.resolve_row(&gids, &breaks, &mut old_scratch);
+                    if old_scratch.stats.exhausted {
+                        exhausted_old += 1;
+                        continue;
+                    }
+                    assert_eq!(
+                        new_out, old_out,
+                        "{name} new != old resolver on row {text:?} breaks={breaks:?} gids={gids:?} new={new_out:?} old={old_out:?}"
+                    );
+                    compared += 1;
+                }
+            }
+            eprintln!(
+                "EQUIV {name}: compared={compared} exhausted_old={exhausted_old} rows={} real_lines={real_lines}",
+                texts.len()
+            );
+            total_compared += compared;
+        }
+        assert!(
+            checked_fonts >= 2,
+            "RLIGFONT_CORPUS must contain at least 2 corpus fonts"
+        );
+        assert!(
+            total_compared >= 5000,
+            "equivalence compared only {total_compared} in-budget rows"
+        );
     }
 
     #[test]

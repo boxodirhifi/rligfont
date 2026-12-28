@@ -10,7 +10,7 @@ Mealy transducer at load; resolve per-cell glyph alternates at draw time with
 an O(1) step. No hot-path shaper, no grid rewrite. Target: Alacritty.
 Standalone Rust crate first; integration later.
 
-## Current state — 2026-12-27 (Phase 1c ReverseChain type 8 complete)
+## Current state — 2026-12-28 (Phase 1c rewritten resolver inner loop)
 - Phase 1 COMPLETE: all modules built (`extract`/`ir`/`dag`/`classes`/
   `moore`/`compile`/`machine`/`resolver`/`lib`), 51 tests passing, zero
   warnings. Files: `ENDGOAL.txt` (v3.3), `agent.md`, `Cargo.toml`,
@@ -28,6 +28,24 @@ Standalone Rust crate first; integration later.
   caps on rules/predicates/stage-AC nodes, fuel charged per stage plan
   symbol/scan, checked u16 conversions, BTreeMap/BTreeSet for font-derived
   keys. `machine.rs` and retained table path unchanged.
+- Resolver inner loop rewritten (2026-12-28; hybrid fast table dropped):
+  load-time per-(lookup, starting glyph) rule lists + per-stage glyph
+  bitmaps; runtime checks only indexed rules directly (anchor on cur,
+  input/lookahead on prev within segment, backtrack on cur
+  nearest-first within the enclosing anchor's segment). AC harvest and
+  BTreeSet backtrack history removed; nested records, breaks (segment
+  starts + cross-break deferred-write discard), reverse stages, and
+  the per-row work budget kept. Scratch reuses prev/cur/seg_starts/
+  cand_positions — zero internal allocations per row after warmup
+  (alloc/resolve = 1.00 in bench = returned output Vec only).
+  Huge/class-0 anchor populations go on an always-check list merged in
+  rule order (corpus anchors are all small: max population 157).
+  Pre-rewrite resolver preserved test-only in `src/resolver_old.rs`;
+  `new_resolver_matches_old_resolver_on_corpus` requires byte-identical
+  output on 5,200 real lines (repo sources/docs) + 300 random symbol
+  strings + differential strings per font (5,751 compared rows/font,
+  0 exhausted exemptions needed on those rows). Strict harfrust
+  differential unchanged and green.
 - GSUB type 8 (`ReverseChainSingleSubst` Format1) implemented as a resolver
   stage:
   - IR: `LookupBody::Reverse(Vec<ReverseSubtable>)`; `ReverseSubtable` has
@@ -152,21 +170,17 @@ Standalone Rust crate first; integration later.
   in upstream Fira too; GSUB identical to NF, only num_glyphs differs).
 - Release-only benchmark: `examples/bench.rs` (run `RLIGFONT_CORPUS=... cargo
   run --release --example bench`; debug build exits with message). Single
-  threaded, resolver time only, 50x200 = 10,000 cells, 5 warmup frames + 100
-  timed iterations, `std::time::Instant`, median/p99; workloads `=` (200x50),
-  `-` (200x50), `code` (ASCII-normalized first 10k chars of `src/compile.rs`,
-  200x50). Allocation probe uses a counting global allocator after warmup and
-  asserts reusable `prev`/`cur` row-buffer capacities do not grow; reports
-  allocations per `resolve_row` (currently large for engaged contextual
-  stages: e.g. Fira `=` 13812/resolve, Cascadia `=` 20819, Iosevka `=` 4396,
-  Monaspace `=` 1.00; measured, not optimized). Harfrust measured separately
-  with one cached `ShapePlan` per font and reused `Buffer`; report
-  resolver:harfrust ratios explicitly state plan cached. CPU: `AMD Ryzen 5
-  7535HS with Radeon Graphics`. Latest run: all workloads/fonts FAIL both
-  120Hz (8.33ms) and 60Hz (16.67ms) except MonaspaceNeon `=`/`-` (0.88/0.87ms
-  median, PASS both). JetBrains `code` exhausts row work budget on 6 of 50
-  rows/frame (user-visible log once: `rligfont: row work budget exhausted;
-  rendering row plainly`); guard returns plain rows. No optimization done.
+  threaded, resolver-only timing, 50x200 = 10,000 cells, 5 warmup frames + 100
+  timed iterations, median/p99; workloads plain (prose), operators (operator
+  tokens), code (ASCII-normalized first 10k chars of `src/compile.rs`).
+  Harfrust measured separately with one cached `ShapePlan` per font and reused
+  `Buffer`. CPU: `AMD Ryzen 5 7535HS with Radeon Graphics`.
+  Rewritten resolver (final run): plain 54-158 ns/cell, operators
+  41-490 ns/cell, code 47-200 ns/cell (Monaspace/Iosevka code under the
+  100 ns/cell target at 47/85; Fira/Cascadia/JetBrains code 133-200).
+  Resolver:harfrust ratios 0.25-3.63 — comparable to HarfBuzz cached-plan
+  (44-637 ns/cell), faster on operators for most fonts. Old resolver was
+  ~1,300-50,000 ns/cell on these workloads. No exhausted rows; 1 alloc/resolve.
 - Tooling: cargo fmt --check, clippy -D warnings, cargo test --all (51 tests
   with RLIGFONT_CORPUS, including corpus+differential), cargo audit, cargo
   deny check, cargo +nightly miri test (2 known deep tests skipped) all green
@@ -283,3 +297,12 @@ Decisions already locked in Phase 1 (do not re-litigate):
   baseline 36->44 explained with exact six-font corpus hashes; release-only
   benchmark added with allocations/harfrust cached-plan ratio; 51 tests and
   all gates green.
+- 2026-12-28: Hybrid fast table (previous entry) dropped at user direction;
+  resolver inner loop rewritten instead: per-(stage, starting glyph) rule
+  lists + candidate bitmaps, direct rule checks, AC harvest and BTreeSet
+  history removed, zero internal per-row allocations after warmup. Old
+  resolver kept test-only (`src/resolver_old.rs`); equivalence test
+  (5,200 real lines + random symbol strings, 5,751 compared rows/font,
+  byte-identical) green. Bench: 35-490 ns/cell across workloads (code
+  47-200), resolver:harfrust 0.25-3.63 with cached plan. 52 tests + all
+  gates green (fmt/clippy/audit/deny/miri).

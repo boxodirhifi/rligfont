@@ -1,55 +1,65 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Two-pass row resolver (Phase 1c primary resolver).
+//! Two-pass row resolver (rewritten inner loop).
 //!
-//! GSUB lookups apply as sequential full passes. For stage k, backtrack
-//! matches cells already rewritten by stage k (left of the anchor), while
-//! input/lookahead matches cells still holding stage k-1's output (anchor
-//! and right). The resolver therefore loops stages in ascending lookup
-//! order and, for each engaged stage, runs:
+//! GSUB lookups apply as sequential full passes (stages in ascending
+//! lookup order). For stage k, backtrack reads cells already rewritten
+//! by stage k (left of the anchor, in `cur`), while input/lookahead
+//! read cells still holding stage k-1's output (`prev`); reverse
+//! stages run right-to-left with backtrack in `prev` (left, not yet
+//! touched) and lookahead in `cur` (right, already rewritten).
 //!
-//! - Pass 1 (right context, forward over `prev` = stage k-1's output): an
-//!   Aho-Corasick subset over the stage's (anchor + input_extra +
-//!   lookahead) patterns harvests per-position candidate rules. A stage
-//!   whose input coverage matches no cell in `prev` is skipped outright.
-//! - Pass 2 (left context + emission, forward over `cur` = copy of
-//!   `prev`): a per-stage backtrack summary is advanced by `cur` (the
-//!   same-stage intermediates, never the final row). Per position:
-//!   filter candidates by backtrack against that summary, first match
-//!   wins within the stage, empty actions block, apply substitutions to
-//!   `cur`, advance the stage summary by `cur[i]`.
+//! Load-time index (the only precomputation): for each lookup, a list
+//! of rules for each starting glyph — the glyphs matched by each
+//! rule's anchor predicate in stage-input (`prev`) space — plus a
+//! per-stage candidate bitmap over glyph ids. Rules whose anchor
+//! population is huge (or a class-0 complement) go on a per-lookup
+//! always-check list instead of being enumerated per glyph; iteration
+//! merges indexed and always rules in original rule order, preserving
+//! first-match-wins. At runtime a stage scans its bitmap once to find
+//! candidate anchor positions, then checks only those rules directly:
+//! anchor on `cur`, input/lookahead on `prev` within the anchor's
+//! break-segment, backtrack on `cur` nearest-first within the
+//! enclosing anchor's segment. Nested contextual records recurse
+//! (depth-capped) with the same direct checks at their target
+//! position. No Aho-Corasick harvest, no backtrack-AC summary, and no
+//! per-cell allocation: scratch (`prev`/`cur`/`seg_starts`/
+//! `cand_positions`) is reused across rows; the only per-row allocation
+//! is the returned output vector itself.
 //!
-//! Deferred writes (`sequence_index > 0`) write directly into `cur` at
-//! `i + seq` within the stage. Breaks reset segmentation and every
-//! stage's backtrack summary. Nested contextual records recurse with a
-//! depth cap and use the backtrack summary at the target position. Two
-//! row buffers are reused across stages and rows (transient, never a
-//! persistent resolved layer — A6).
-//!
-//! Security (SR-3): a per-row work budget caps total rule/edge/prefilter
-//! tests and per-cell candidate sets. On exhaustion the row renders
-//! plainly (raw glyphs) and logs once — never panic, never hang.
+//! Security (SR-3): a per-row work budget caps stage scans and rule
+//! checks, plus a per-cell harvest-equivalent candidate cap. On
+//! exhaustion the row renders plainly (raw glyphs) and logs once —
+//! never panic, never hang. The pre-rewrite resolver is preserved
+//! under `crate::resolver_old` (test-only) for output-equivalence
+//! testing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::ir::{ClassDefRanges, Coverage, Gid, LookupBody, Pred, Program, ReverseSubtable};
+use crate::ir::{ClassDefRanges, Gid, LookupBody, Pred, Program, ReverseSubtable};
 use crate::{CompileError, Fuel, MAX_CONTEXT, MAX_RULES};
 
 /// Maximum nesting depth for contextual SequenceLookupRecords.
 pub const MAX_NESTING_DEPTH: u32 = 4;
-/// Per-row work budget: total pass-1 edge tests + pass-2 rule tests
-/// (plus prefilter coverage tests).
+/// Per-row work budget: stage bitmap scans (prefilter) + direct rule
+/// checks (rule tests).
 pub const MAX_ROW_WORK: usize = 200_000;
-/// Per-cell candidate-set cap (completions harvested for one anchor).
+/// Per-cell candidate cap: rules passing anchor+input/lookahead
+/// checks at one anchor (harvest-equivalent count).
 pub const MAX_CANDIDATES_PER_CELL: usize = 64;
+/// Anchor populations above this go on the always-check list instead
+/// of being enumerated into the per-glyph index.
+const MAX_INDEXED_POPULATION: u64 = 4096;
+/// Candidate bitmap words over the full u16 glyph space.
+const BITMAP_WORDS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ResolveStats {
-    /// AC edge tests (pass 1) + contextual rule tests (pass 2).
+    /// Direct contextual rule checks (pass 2) + reverse context tests.
     pub rule_tests: usize,
-    /// Per-row prefilter predicate tests over the stage input coverage.
+    /// Stage bitmap scan tests (one per cell per scanned stage).
     pub prefilter_tests: usize,
-    /// Stages considered / engaged (prefilter hit) by this row.
+    /// Stages considered / engaged (bitmap hit) by this row.
     pub stages_checked: usize,
     pub stages_engaged: usize,
     pub max_candidates: usize,
@@ -66,20 +76,23 @@ impl ResolveStats {
 
 #[derive(Default)]
 pub struct ResolverScratch {
-    /// Per-position harvested rule ids for the currently engaged stage.
-    candidates: Vec<Vec<u16>>,
     /// Row buffers: `prev` is stage k-1's output, `cur` stage k's work.
     prev: Vec<Gid>,
     cur: Vec<Gid>,
+    /// Break-segment start per position for the current row.
+    seg_starts: Vec<usize>,
+    /// Candidate anchor positions for the current stage.
+    cand_positions: Vec<usize>,
     pub stats: ResolveStats,
 }
 
 impl ResolverScratch {
     fn reset(&mut self, n: usize) {
-        self.candidates.clear();
-        self.candidates.resize_with(n, Vec::new);
+        let _ = n;
         self.prev.clear();
         self.cur.clear();
+        self.seg_starts.clear();
+        self.cand_positions.clear();
         self.stats = ResolveStats::default();
     }
 
@@ -94,17 +107,49 @@ impl ResolverScratch {
 #[derive(Debug, Clone)]
 struct ResolverRule {
     anchor_pid: u16,
-    bt_len: usize,
-    reach: usize,
+    /// Backtrack predicate ids, nearest-first (IR order).
+    bt_pids: Vec<u16>,
+    /// Input-extra predicate ids.
+    input_pids: Vec<u16>,
+    /// Lookahead predicate ids.
+    la_pids: Vec<u16>,
     input_len: usize,
+    reach: usize,
     actions: Vec<crate::ir::Action>,
 }
 
 #[derive(Debug, Clone)]
 enum ResolverLookup {
-    Single(Vec<Vec<(Gid, Gid)>>),
-    Contextual(Vec<u32>),
+    /// Sorted (input, output) pairs, first-subtable-wins deduped.
+    Single(Vec<(Gid, Gid)>),
+    /// Contextual lookup; rules live in `RowResolver::rules`,
+    /// indexed per lookup in `lookup_index`.
+    Contextual,
     Reverse(Vec<ReverseSubtable>),
+}
+
+/// Per-lookup index: rules by starting glyph (anchor-matched in
+/// `prev` space), plus always-check rules (huge/class-0 anchors).
+#[derive(Debug, Default, Clone)]
+struct GlyphIndex {
+    glyphs: Vec<Gid>,
+    /// Parallel to `glyphs`: (start, len) into `flat`.
+    ranges: Vec<(u32, u32)>,
+    flat: Vec<u32>,
+    always: Vec<u32>,
+}
+
+impl GlyphIndex {
+    fn rules_for(&self, g: Gid) -> &[u32] {
+        match self.glyphs.binary_search(&g) {
+            Ok(i) => {
+                let (start, len) = self.ranges[i];
+                let start = start as usize;
+                self.flat.get(start..start + len as usize).unwrap_or(&[])
+            }
+            Err(_) => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,17 +159,13 @@ enum StageKind {
     Reverse,
 }
 
-/// One GSUB stage: prefilter coverage plus the right-context AC over the
-/// contextual rules reachable from this stage (its own lookup and any
-/// nested contextual record targets). Reverse stages use direct coverage
-/// matching and leave the AC tables empty.
+/// One GSUB stage with its candidate-glyph bitmap.
 #[derive(Debug)]
 struct StagePlan {
     lookup: u16,
     kind: StageKind,
-    input_preds: Vec<u16>,
-    ac_edges: Vec<Vec<(u16, u16)>>,
-    ac_term: Vec<Vec<u32>>,
+    bitmap: Vec<u64>,
+    has_candidates: bool,
 }
 
 #[derive(Debug)]
@@ -132,56 +173,119 @@ pub struct RowResolver {
     stages: Vec<u16>,
     plans: Vec<StagePlan>,
     lookups: Vec<Option<ResolverLookup>>,
+    lookup_index: Vec<Option<GlyphIndex>>,
     rules: Vec<ResolverRule>,
     class_defs: Vec<ClassDefRanges>,
     preds: Vec<Pred>,
-    // Backtrack AC over effective-stream patterns (subset, failure links).
-    bt_edges: Vec<BTreeMap<u16, usize>>,
-    bt_fail: Vec<usize>,
-    bt_term: Vec<Vec<u32>>,
-    matched_words: usize,
     max_seq: u16,
     logged_exhaustion: AtomicBool,
 }
 
-fn single_map(maps: &[Vec<(Gid, Gid)>], g: Gid) -> Option<Gid> {
-    for sub in maps {
-        for &(inp, out) in sub {
-            if inp == g {
-                return Some(out);
+fn bitmap_test(bitmap: &[u64], g: Gid) -> bool {
+    match bitmap.get(usize::from(g) / 64) {
+        Some(word) => (word >> (g & 63)) & 1 == 1,
+        None => false,
+    }
+}
+
+fn bitmap_set_range(bitmap: &mut [u64], s: Gid, e: Gid, value: bool) {
+    let (s, e) = (usize::from(s), usize::from(e));
+    if s > e {
+        return;
+    }
+    let first = s / 64;
+    let last = e / 64;
+    for w in first..=last {
+        let Some(word) = bitmap.get_mut(w) else { break };
+        let lo = if w == first { s % 64 } else { 0 };
+        let hi = if w == last { e % 64 } else { 63 };
+        let mask: u64 = if lo == 0 && hi == 63 {
+            u64::MAX
+        } else {
+            ((1u64 << (hi - lo + 1)) - 1) << lo
+        };
+        if value {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+}
+
+fn bitmap_set_pred(bitmap: &mut [u64], pred: &Pred, defs: &[ClassDefRanges]) {
+    match pred {
+        Pred::Cov(cov) => {
+            for &(s, e) in &cov.ranges {
+                bitmap_set_range(bitmap, s, e, true);
+            }
+        }
+        Pred::ClassEq { def, class } => {
+            let Some(d) = defs.get(*def) else { return };
+            if *class == 0 {
+                for word in bitmap.iter_mut() {
+                    *word = u64::MAX;
+                }
+                for &(s, e, _c) in &d.ranges {
+                    bitmap_set_range(bitmap, s, e, false);
+                }
+            } else {
+                for &(s, e, c) in &d.ranges {
+                    if c == *class {
+                        bitmap_set_range(bitmap, s, e, true);
+                    }
+                }
             }
         }
     }
-    None
 }
 
-fn ac_insert(
-    mut node: u16,
-    pid: u16,
-    edges: &mut Vec<Vec<(u16, u16)>>,
-    term: &mut Vec<Vec<u32>>,
-) -> Result<u16, CompileError> {
-    let existing = edges
-        .get(usize::from(node))
-        .and_then(|es| es.iter().find(|&&(p, _)| p == pid).map(|&(_, ch)| ch));
-    if let Some(ch) = existing {
-        node = ch;
-    } else {
-        if edges.len() > usize::from(u16::MAX) {
-            return Err(CompileError::CapExceeded("resolver AC nodes"));
+/// Population of an anchor predicate, or None for class-0 complements
+/// (always-check list). Checked arithmetic; overflow means huge.
+fn anchor_population(pred: &Pred, defs: &[ClassDefRanges]) -> Option<u64> {
+    match pred {
+        Pred::Cov(cov) => cov.ranges.iter().try_fold(0u64, |acc, &(s, e)| {
+            acc.checked_add(u64::from(e) - u64::from(s) + 1)
+        }),
+        Pred::ClassEq { def, class } => {
+            if *class == 0 {
+                None
+            } else {
+                defs.get(*def).map(|d| {
+                    d.ranges
+                        .iter()
+                        .filter(|r| r.2 == *class)
+                        .map(|r| u64::from(r.1) - u64::from(r.0) + 1)
+                        .sum()
+                })
+            }
         }
-        let node_idx = usize::from(node);
-        if node_idx >= edges.len() {
-            return Err(CompileError::InvalidTransition("resolver AC node"));
-        }
-        edges.push(Vec::new());
-        term.push(Vec::new());
-        let ch = u16::try_from(edges.len() - 1)
-            .map_err(|_| CompileError::CapExceeded("resolver AC nodes"))?;
-        edges[node_idx].push((pid, ch));
-        node = ch;
     }
-    Ok(node)
+}
+
+/// Enumerate glyphs matching a predicate directly. Only called when
+/// `anchor_population` is Some and <= MAX_INDEXED_POPULATION.
+fn enumerate_anchor_glyphs(pred: &Pred, defs: &[ClassDefRanges], out: &mut Vec<Gid>) {
+    match pred {
+        Pred::Cov(cov) => {
+            for &(s, e) in &cov.ranges {
+                out.extend(
+                    (u32::from(s)..=u32::from(e)).map(|g| u16::try_from(g).unwrap_or(u16::MAX)),
+                );
+            }
+        }
+        Pred::ClassEq { def, class } => {
+            if let Some(d) = defs.get(*def) {
+                for &(s, e, c) in &d.ranges {
+                    if c == *class {
+                        out.extend(
+                            (u32::from(s)..=u32::from(e))
+                                .map(|g| u16::try_from(g).unwrap_or(u16::MAX)),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl RowResolver {
@@ -205,9 +309,10 @@ impl RowResolver {
         }
     }
 
-    /// Resolve one row. `breaks[i] == true` resets every stage's context
-    /// before cell i (missing entries count as false). Returns per-cell
-    /// glyph ids; on work-budget exhaustion returns the raw row plainly.
+    /// Resolve one row. `breaks[i] == true` resets every stage's
+    /// context before cell i (missing entries count as false).
+    /// Returns per-cell glyph ids; on work-budget exhaustion returns
+    /// the raw row plainly.
     pub fn resolve_row(
         &self,
         glyphs: &[Gid],
@@ -220,14 +325,31 @@ impl RowResolver {
         if n == 0 {
             return Vec::new();
         }
-        let is_break = |i: usize| breaks.get(i).copied().unwrap_or(false);
+        scratch.seg_starts.reserve(n);
+        let mut seg = 0usize;
+        for i in 0..n {
+            if breaks.get(i).copied().unwrap_or(false) {
+                seg = i;
+            }
+            scratch.seg_starts.push(seg);
+        }
 
         for plan in &self.plans {
             scratch.stats.stages_checked += 1;
-            let Some(hit) = self.stage_hits(plan, &scratch.prev, &mut scratch.stats) else {
-                return self.plain(glyphs, scratch);
-            };
-            if !hit {
+            if !plan.has_candidates {
+                continue;
+            }
+            scratch.cand_positions.clear();
+            for i in 0..n {
+                scratch.stats.prefilter_tests += 1;
+                if scratch.stats.over_budget() {
+                    return self.plain(glyphs, scratch);
+                }
+                if bitmap_test(&plan.bitmap, scratch.prev[i]) {
+                    scratch.cand_positions.push(i);
+                }
+            }
+            if scratch.cand_positions.is_empty() {
                 continue;
             }
             scratch.stats.stages_engaged += 1;
@@ -236,67 +358,57 @@ impl RowResolver {
 
             match plan.kind {
                 StageKind::Single => {
-                    if let Some(Some(ResolverLookup::Single(maps))) =
+                    if let Some(Some(ResolverLookup::Single(pairs))) =
                         self.lookups.get(usize::from(plan.lookup))
                     {
-                        for g in scratch.cur.iter_mut() {
-                            if let Some(nv) = single_map(maps, *g) {
-                                *g = nv;
+                        for ci in 0..scratch.cand_positions.len() {
+                            let i = scratch.cand_positions[ci];
+                            let g = scratch.cur[i];
+                            if let Ok(pos) = pairs.binary_search_by_key(&g, |&(inp, _)| inp) {
+                                scratch.cur[i] = pairs[pos].1;
                             }
                         }
                     }
                 }
                 StageKind::Reverse => {
-                    if !self.apply_reverse_stage(
+                    let positions = std::mem::take(&mut scratch.cand_positions);
+                    let ok = self.apply_reverse_stage(
                         plan.lookup,
                         &scratch.prev,
                         &mut scratch.cur,
                         breaks,
                         &mut scratch.stats,
-                    ) {
+                        &positions,
+                    );
+                    scratch.cand_positions = positions;
+                    if !ok {
                         return self.plain(glyphs, scratch);
                     }
                 }
                 StageKind::Contextual => {
-                    for cand in scratch.candidates.iter_mut() {
-                        cand.clear();
-                    }
-                    if !self.harvest_stage(
-                        plan,
-                        &scratch.prev,
-                        breaks,
-                        &mut scratch.candidates,
-                        &mut scratch.stats,
-                    ) {
-                        return self.plain(glyphs, scratch);
-                    }
-                    for cand in scratch.candidates.iter_mut() {
-                        if cand.len() > 1 {
-                            cand.sort_unstable();
-                            cand.dedup();
-                        }
-                    }
-
-                    let mut hist: BTreeSet<u16> = BTreeSet::from([0]);
                     let mut skip_until = 0usize;
-                    for i in 0..n {
-                        if is_break(i) {
-                            hist = BTreeSet::from([0]);
-                            skip_until = 0;
-                            // Discard deferred writes that crossed a break.
-                            scratch.cur[i..].copy_from_slice(&scratch.prev[i..]);
+                    let mut cur_seg: Option<usize> = None;
+                    for ci in 0..scratch.cand_positions.len() {
+                        let i = scratch.cand_positions[ci];
+                        let seg = scratch.seg_starts[i];
+                        if cur_seg != Some(seg) {
+                            if cur_seg.is_some() {
+                                // Discard deferred writes that crossed
+                                // this break.
+                                scratch.cur[seg..].copy_from_slice(&scratch.prev[seg..]);
+                                skip_until = 0;
+                            }
+                            cur_seg = Some(seg);
                         }
                         if i < skip_until {
-                            let g = scratch.cur[i];
-                            hist = self.bt_transition(&hist, g);
                             continue;
                         }
                         let outcome = self.apply_lookup(
                             &mut scratch.cur,
-                            &scratch.candidates,
-                            &mut scratch.stats.rule_tests,
-                            &hist,
-                            i,
+                            &scratch.prev,
+                            &scratch.seg_starts,
+                            &mut scratch.stats,
+                            seg,
                             plan.lookup,
                             i,
                             0,
@@ -306,8 +418,11 @@ impl RowResolver {
                         {
                             return self.plain(glyphs, scratch);
                         }
-                        let g = scratch.cur[i];
-                        hist = self.bt_transition(&hist, g);
+                    }
+                    if let Some(final_seg) = scratch.seg_starts.last().copied() {
+                        if cur_seg != Some(final_seg) {
+                            scratch.cur[final_seg..].copy_from_slice(&scratch.prev[final_seg..]);
+                        }
                     }
                 }
             }
@@ -316,33 +431,10 @@ impl RowResolver {
         scratch.prev.clone()
     }
 
-    /// Per-stage coverage prefilter: does any cell in `prev` match one of
-    /// the stage's input predicates? Returns None on budget exhaustion.
-    fn stage_hits(&self, plan: &StagePlan, row: &[Gid], stats: &mut ResolveStats) -> Option<bool> {
-        if plan.input_preds.is_empty() {
-            return Some(false);
-        }
-        for &gid in row {
-            for &pid in &plan.input_preds {
-                stats.prefilter_tests += 1;
-                if stats.over_budget() {
-                    return None;
-                }
-                if self.pred_matches(pid, gid) {
-                    return Some(true);
-                }
-            }
-        }
-        Some(false)
-    }
-
-    /// Reverse-chain single-substitution stage: full right-to-left pass
-    /// directly over the row. OpenType chain names are in logical LTR
-    /// order: backtrack coverages read left cells (`prev` at `i-1-j`,
-    /// not yet processed); lookahead coverages read right cells (`cur`
-    /// at `i+1+j`, already processed/rewritten by this stage). Nearest
-    /// first on both sides. No AC is built for reverse stages. Returns
-    /// false on work-budget exhaustion.
+    /// Reverse-chain single-substitution stage over candidate
+    /// positions, right-to-left. Backtrack reads left cells in `prev`
+    /// (not yet processed); lookahead reads right cells in `cur`
+    /// (already rewritten). Returns false on budget exhaustion.
     fn apply_reverse_stage(
         &self,
         lookup_idx: u16,
@@ -350,13 +442,14 @@ impl RowResolver {
         cur: &mut [Gid],
         breaks: &[bool],
         stats: &mut ResolveStats,
+        positions: &[usize],
     ) -> bool {
         let n = cur.len();
         let Some(Some(ResolverLookup::Reverse(tables))) = self.lookups.get(usize::from(lookup_idx))
         else {
             return true;
         };
-        for i in (0..n).rev() {
+        for &i in positions.iter().rev() {
             for table in tables {
                 if table.context_len() > MAX_CONTEXT {
                     continue;
@@ -369,14 +462,8 @@ impl RowResolver {
                     continue;
                 };
                 let mut matched = true;
-                // Backtrack: nearest-first to the left, still unprocessed
-                // in `prev`.
                 for (j, cov) in table.backtrack_coverages.iter().enumerate() {
-                    let Some(dist) = j.checked_add(1) else {
-                        matched = false;
-                        break;
-                    };
-                    let Some(pos) = i.checked_sub(dist) else {
+                    let Some(pos) = i.checked_sub(j + 1) else {
                         matched = false;
                         break;
                     };
@@ -396,10 +483,8 @@ impl RowResolver {
                 if !matched {
                     continue;
                 }
-                // Lookahead: nearest-first to the right, in `cur`, already
-                // processed/rewritten by this stage.
                 for (j, cov) in table.lookahead_coverages.iter().enumerate() {
-                    let Some(pos) = i.checked_add(1).and_then(|v| v.checked_add(j)) else {
+                    let Some(pos) = i.checked_add(1 + j) else {
                         matched = false;
                         break;
                     };
@@ -419,152 +504,30 @@ impl RowResolver {
                 if !matched {
                     continue;
                 }
-                // Validate() at build time guarantees this index exists;
-                // keep the runtime access panic-free regardless.
                 let Some(&out) = table.substitutes.get(sub_index) else {
                     continue;
                 };
                 cur[i] = out;
-                break; // first subtable whose input and context match wins
+                break; // first matching subtable wins
             }
         }
         true
     }
 
-    /// Pass 1 for one stage: harvest candidate rules over `prev` (the
-    /// previous stage's output), respecting break segmentation.
-    fn harvest_stage(
-        &self,
-        plan: &StagePlan,
-        row: &[Gid],
-        breaks: &[bool],
-        candidates: &mut [Vec<u16>],
-        stats: &mut ResolveStats,
-    ) -> bool {
-        let mut seg_start = 0usize;
-        let mut ac: BTreeSet<u16> = BTreeSet::new();
-        for (i, &gid) in row.iter().enumerate() {
-            if breaks.get(i).copied().unwrap_or(false) {
-                ac.clear();
-                seg_start = i;
-            }
-            let mut next: BTreeSet<u16> = BTreeSet::new();
-            let mut sources: Vec<u16> = Vec::with_capacity(1 + ac.len());
-            sources.push(0);
-            sources.extend(ac.iter().copied());
-            for node in sources {
-                if let Some(edges) = plan.ac_edges.get(usize::from(node)) {
-                    for &(pid, child) in edges {
-                        stats.rule_tests += 1;
-                        if stats.over_budget() {
-                            return false;
-                        }
-                        if self.pred_matches(pid, gid) {
-                            next.insert(child);
-                        }
-                    }
-                }
-            }
-            for &node in &next {
-                if let Some(terms) = plan.ac_term.get(usize::from(node)) {
-                    for &rid in terms {
-                        let Some(rule) = self.rules.get(rid as usize) else {
-                            continue;
-                        };
-                        let Ok(rid16) = u16::try_from(rid) else {
-                            continue;
-                        };
-                        let reach = rule.reach;
-                        if i >= reach && i - reach >= seg_start {
-                            let anchor = i - reach;
-                            if let Some(cell) = candidates.get_mut(anchor) {
-                                cell.push(rid16);
-                                if cell.len() > MAX_CANDIDATES_PER_CELL {
-                                    return false;
-                                }
-                                if cell.len() > stats.max_candidates {
-                                    stats.max_candidates = cell.len();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ac = next;
-        }
-        true
-    }
-
-    /// Backtrack summary at `anchor`, advanced from the stage's summary at
-    /// `base_pos` over the current `cur` values in `base_pos..anchor`.
-    fn matched_at(
-        &self,
-        hist: &BTreeSet<u16>,
-        base_pos: usize,
-        anchor: usize,
-        cur: &[Gid],
-    ) -> Vec<u64> {
-        let mut h = hist.clone();
-        for j in base_pos..anchor {
-            let g = cur.get(j).copied().unwrap_or(0);
-            h = self.bt_transition(&h, g);
-        }
-        let mut matched = vec![0u64; self.matched_words];
-        for &node in &h {
-            if let Some(terms) = self.bt_term.get(usize::from(node)) {
-                for &rid in terms {
-                    let w = (rid / 64) as usize;
-                    if let Some(word) = matched.get_mut(w) {
-                        *word |= 1u64 << (rid % 64);
-                    }
-                }
-            }
-        }
-        matched
-    }
-
-    fn plain(&self, glyphs: &[Gid], scratch: &mut ResolverScratch) -> Vec<Gid> {
-        scratch.stats.exhausted = true;
-        if !self.logged_exhaustion.swap(true, Ordering::Relaxed) {
-            eprintln!("rligfont: row work budget exhausted; rendering row plainly");
-        }
-        glyphs.to_vec()
-    }
-
-    fn bt_transition(&self, hist: &BTreeSet<u16>, gid: Gid) -> BTreeSet<u16> {
-        let mut next: BTreeSet<u16> = BTreeSet::from([0]);
-        for &v in hist {
-            if let Some(edges) = self.bt_edges.get(usize::from(v)) {
-                for (&pid, &child) in edges {
-                    if self.pred_matches(pid, gid) {
-                        let mut x = child;
-                        loop {
-                            next.insert(x as u16);
-                            if x == 0 {
-                                break;
-                            }
-                            x = self.bt_fail[x];
-                        }
-                    }
-                }
-            }
-        }
-        next
-    }
-
-    /// Apply one lookup at `anchor` to `cur`. Returns Matched if a rule
-    /// matched (including guards, which leave the value unchanged but
-    /// block the lookup). `base_hist`/`base_pos` locate the backtrack
-    /// summary of the enclosing stage pass so nested records at later
-    /// sequence indices evaluate backtrack at their own target position.
+    /// Apply one lookup at `anchor` to `cur`, checking only rules
+    /// indexed by (lookup, `prev[anchor]`) plus always-check rules, in
+    /// original rule order. `base_seg_start` is the break-segment
+    /// start of the enclosing (depth-0) anchor: nested backtrack is
+    /// evaluated against `cur` within that segment, matching the old
+    /// summary semantics. Returns Matched for guard hits too.
     #[allow(clippy::too_many_arguments)]
     fn apply_lookup(
         &self,
         cur: &mut [Gid],
-        candidates: &[Vec<u16>],
-        work: &mut usize,
-        base_hist: &BTreeSet<u16>,
-        base_pos: usize,
+        prev: &[Gid],
+        seg_starts: &[usize],
+        stats: &mut ResolveStats,
+        base_seg_start: usize,
         lookup_idx: u16,
         anchor: usize,
         depth: u32,
@@ -577,54 +540,125 @@ impl RowResolver {
             return ApplyOutcome::NoMatch;
         };
         match lookup {
-            ResolverLookup::Single(maps) => {
+            ResolverLookup::Single(pairs) => {
                 let val = cur[anchor];
-                if let Some(out) = single_map(maps, val) {
-                    cur[anchor] = out;
-                    ApplyOutcome::Matched
-                } else {
-                    ApplyOutcome::NoMatch
+                match pairs.binary_search_by_key(&val, |&(inp, _)| inp) {
+                    Ok(pos) => {
+                        cur[anchor] = pairs[pos].1;
+                        ApplyOutcome::Matched
+                    }
+                    Err(_) => ApplyOutcome::NoMatch,
                 }
             }
             ResolverLookup::Reverse(_) => {
-                // Reverse lookups run only as full stage passes; nested
-                // SequenceLookupRecord application is not defined for
-                // type 8 (it has no records of its own).
+                // Reverse lookups run only as full stage passes.
                 ApplyOutcome::NoMatch
             }
-            ResolverLookup::Contextual(rule_ids) => {
+            ResolverLookup::Contextual => {
                 if depth == 0 && anchor < *skip_until {
                     return ApplyOutcome::NoMatch;
                 }
-                let matched = self.matched_at(base_hist, base_pos, anchor, cur);
-                for &rid in rule_ids {
-                    *work += 1;
-                    if *work > MAX_ROW_WORK {
+                let Some(Some(index)) = self.lookup_index.get(usize::from(lookup_idx)) else {
+                    return ApplyOutcome::NoMatch;
+                };
+                let indexed = index.rules_for(prev[anchor]);
+                let always: &[u32] = &index.always;
+                let mut harvest_count = 0usize;
+                let mut ai = 0usize;
+                let mut bi = 0usize;
+                while ai < indexed.len() || bi < always.len() {
+                    let (rid, from_always) =
+                        if bi >= always.len() || (ai < indexed.len() && indexed[ai] < always[bi]) {
+                            let r = indexed[ai];
+                            ai += 1;
+                            (r, false)
+                        } else {
+                            let r = always[bi];
+                            bi += 1;
+                            (r, true)
+                        };
+                    stats.rule_tests += 1;
+                    if stats.rule_tests > MAX_ROW_WORK {
                         return ApplyOutcome::BudgetOut;
-                    }
-                    let rid16 = u16::try_from(rid).unwrap_or(u16::MAX);
-                    let cand = candidates.get(anchor).map(|v| v.as_slice()).unwrap_or(&[]);
-                    if cand.binary_search(&rid16).is_err() {
-                        continue;
                     }
                     let Some(rule) = self.rules.get(rid as usize) else {
                         continue;
                     };
+                    // Harvest-equivalence gate: anchor matched `prev`
+                    // (indexed rules guarantee it; always rules check
+                    // it here), then anchor re-checked on `cur`.
+                    if from_always && !self.pred_matches(rule.anchor_pid, prev[anchor]) {
+                        continue;
+                    }
                     if !self.pred_matches(rule.anchor_pid, cur[anchor]) {
                         continue;
                     }
-                    if rule.bt_len > 0 && !bit_set(&matched, rid) {
+                    // Input-extra + lookahead against `prev`, within
+                    // the anchor's break-segment and row bounds.
+                    let Some(end) = anchor.checked_add(rule.reach) else {
+                        continue;
+                    };
+                    if end >= prev.len() && rule.reach > 0 {
                         continue;
                     }
-                    let input_len = rule.input_len;
+                    if seg_starts.get(end).copied() != seg_starts.get(anchor).copied() {
+                        continue;
+                    }
+                    let mut ctx_ok = true;
+                    for (k, &pid) in rule.input_pids.iter().enumerate() {
+                        match prev.get(anchor + 1 + k) {
+                            Some(&g) if self.pred_matches(pid, g) => {}
+                            _ => {
+                                ctx_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ctx_ok {
+                        continue;
+                    }
+                    for (k, &pid) in rule.la_pids.iter().enumerate() {
+                        match prev.get(anchor + rule.input_len + k) {
+                            Some(&g) if self.pred_matches(pid, g) => {}
+                            _ => {
+                                ctx_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ctx_ok {
+                        continue;
+                    }
+                    harvest_count += 1;
+                    if harvest_count > MAX_CANDIDATES_PER_CELL {
+                        return ApplyOutcome::BudgetOut;
+                    }
+                    if harvest_count > stats.max_candidates {
+                        stats.max_candidates = harvest_count;
+                    }
+                    // Backtrack against `cur`, nearest-first, within
+                    // the enclosing anchor's segment.
+                    let mut bt_ok = true;
+                    for (j, &pid) in rule.bt_pids.iter().enumerate() {
+                        let Some(pos) = anchor.checked_sub(j + 1) else {
+                            bt_ok = false;
+                            break;
+                        };
+                        if pos < base_seg_start || !self.pred_matches(pid, cur[pos]) {
+                            bt_ok = false;
+                            break;
+                        }
+                    }
+                    if !bt_ok {
+                        continue;
+                    }
                     if rule.actions.is_empty() {
                         if depth == 0 {
-                            *skip_until = anchor.saturating_add(input_len);
+                            *skip_until = anchor.saturating_add(rule.input_len);
                         }
                         return ApplyOutcome::Matched; // guard blocks stage
                     }
-                    let actions = rule.actions.clone();
-                    for a in &actions {
+                    for &a in &rule.actions {
                         let target_pos = anchor.saturating_add(usize::from(a.sequence_index));
                         if target_pos >= cur.len() {
                             continue;
@@ -632,18 +666,25 @@ impl RowResolver {
                         let outcome = if depth >= MAX_NESTING_DEPTH {
                             match self.lookups.get(usize::from(a.lookup)) {
                                 Some(Some(ResolverLookup::Single(_))) => self.apply_lookup(
-                                    cur, candidates, work, base_hist, base_pos, a.lookup,
-                                    target_pos, depth, skip_until,
+                                    cur,
+                                    prev,
+                                    seg_starts,
+                                    stats,
+                                    base_seg_start,
+                                    a.lookup,
+                                    target_pos,
+                                    depth,
+                                    skip_until,
                                 ),
                                 _ => ApplyOutcome::NoMatch,
                             }
                         } else {
                             self.apply_lookup(
                                 cur,
-                                candidates,
-                                work,
-                                base_hist,
-                                base_pos,
+                                prev,
+                                seg_starts,
+                                stats,
+                                base_seg_start,
                                 a.lookup,
                                 target_pos,
                                 depth + 1,
@@ -655,13 +696,21 @@ impl RowResolver {
                         }
                     }
                     if depth == 0 {
-                        *skip_until = anchor.saturating_add(input_len);
+                        *skip_until = anchor.saturating_add(rule.input_len);
                     }
                     return ApplyOutcome::Matched;
                 }
                 ApplyOutcome::NoMatch
             }
         }
+    }
+
+    fn plain(&self, glyphs: &[Gid], scratch: &mut ResolverScratch) -> Vec<Gid> {
+        scratch.stats.exhausted = true;
+        if !self.logged_exhaustion.swap(true, Ordering::Relaxed) {
+            eprintln!("rligfont: row work budget exhausted; rendering row plainly");
+        }
+        glyphs.to_vec()
     }
 }
 
@@ -671,17 +720,10 @@ enum ApplyOutcome {
     BudgetOut,
 }
 
-fn bit_set(bits: &[u64], rid: u32) -> bool {
-    let w = (rid / 64) as usize;
-    match bits.get(w) {
-        Some(word) => word & (1u64 << (rid % 64)) != 0,
-        None => false,
-    }
-}
-
-/// Build a two-pass resolver from the extracted program. `compiled`
-/// marks lookups eligible for the resolver; `stages` are feature
-/// lookups in ascending order. Fuel is charged per pattern symbol.
+/// Build a row resolver from the extracted program. `compiled` marks
+/// lookups eligible for the resolver; `stages` are feature lookups in
+/// ascending order. Fuel is charged per rule, per indexed glyph, and
+/// per pattern symbol.
 pub fn build_resolver(
     program: &Program,
     compiled: &[bool],
@@ -690,6 +732,7 @@ pub fn build_resolver(
 ) -> Result<RowResolver, CompileError> {
     let mut rules: Vec<ResolverRule> = Vec::new();
     let mut lookups: Vec<Option<ResolverLookup>> = vec![None; program.lookups.len()];
+    let mut lookup_index: Vec<Option<GlyphIndex>> = vec![None; program.lookups.len()];
     let mut preds: Vec<Pred> = Vec::new();
     fn pred_id(pred: &Pred, preds: &mut Vec<Pred>) -> Result<u16, CompileError> {
         if let Some(p) = preds.iter().position(|q| q == pred) {
@@ -700,8 +743,6 @@ pub fn build_resolver(
         preds.push(pred.clone());
         Ok(id)
     }
-    let mut bt_patterns: Vec<Vec<u16>> = Vec::new();
-    let mut right_patterns: Vec<Vec<u16>> = Vec::new();
     let mut pattern_len = 0usize;
     let mut max_seq = 0u16;
     for (idx, slot) in program.lookups.iter().enumerate() {
@@ -711,7 +752,17 @@ pub fn build_resolver(
         let Some(l) = slot else { continue };
         match &l.body {
             LookupBody::Single(maps) => {
-                lookups[idx] = Some(ResolverLookup::Single(maps.clone()));
+                let mut first_wins: BTreeMap<Gid, Gid> = BTreeMap::new();
+                let mut pair_count = 0u64;
+                for sub in maps {
+                    for &(inp, out) in sub {
+                        pair_count = pair_count.saturating_add(1);
+                        first_wins.entry(inp).or_insert(out);
+                    }
+                }
+                fuel.spend(pair_count)?;
+                let pairs: Vec<(Gid, Gid)> = first_wins.into_iter().collect();
+                lookups[idx] = Some(ResolverLookup::Single(pairs));
             }
             LookupBody::Reverse(tables) => {
                 for table in tables {
@@ -722,7 +773,9 @@ pub fn build_resolver(
                 lookups[idx] = Some(ResolverLookup::Reverse(tables.clone()));
             }
             LookupBody::Contextual(subs) => {
-                let mut ids = Vec::new();
+                let mut groups: BTreeMap<Gid, Vec<u32>> = BTreeMap::new();
+                let mut always: Vec<u32> = Vec::new();
+                let mut glyph_buf: Vec<Gid> = Vec::new();
                 for sub in subs {
                     for rule in sub {
                         if rules.len() >= MAX_RULES {
@@ -734,38 +787,78 @@ pub fn build_resolver(
                         let bt_pids: Vec<u16> = rule
                             .backtrack
                             .iter()
-                            .rev()
                             .map(|p| pred_id(p, &mut preds))
                             .collect::<Result<_, _>>()?;
-                        let right_pids: Vec<u16> = rule
+                        let input_pids: Vec<u16> = rule
                             .input_extra
                             .iter()
-                            .chain(rule.lookahead.iter())
                             .map(|p| pred_id(p, &mut preds))
                             .collect::<Result<_, _>>()?;
-                        pattern_len += 1 + bt_pids.len() + right_pids.len();
+                        let la_pids: Vec<u16> = rule
+                            .lookahead
+                            .iter()
+                            .map(|p| pred_id(p, &mut preds))
+                            .collect::<Result<_, _>>()?;
+                        pattern_len += 1 + bt_pids.len() + input_pids.len() + la_pids.len();
                         for a in &rule.actions {
                             max_seq = max_seq.max(a.sequence_index);
                         }
-                        bt_patterns.push(bt_pids);
-                        right_patterns.push(right_pids);
-                        ids.push(rid);
+                        // Index by starting glyphs matching the anchor
+                        // in prev space (bounded enumeration), else
+                        // always-check list.
+                        match anchor_population(&rule.anchor, &program.class_defs) {
+                            Some(pop) if pop <= MAX_INDEXED_POPULATION => {
+                                fuel.spend(pop)?;
+                                glyph_buf.clear();
+                                enumerate_anchor_glyphs(
+                                    &rule.anchor,
+                                    &program.class_defs,
+                                    &mut glyph_buf,
+                                );
+                                for g in glyph_buf.drain(..) {
+                                    groups.entry(g).or_default().push(rid);
+                                }
+                            }
+                            _ => {
+                                fuel.spend(1)?;
+                                always.push(rid);
+                            }
+                        }
                         rules.push(ResolverRule {
                             anchor_pid,
-                            bt_len: rule.backtrack.len(),
-                            reach: rule.right_reach(),
+                            bt_pids,
+                            input_pids,
+                            la_pids,
                             input_len: rule.input_extra.len() + 1,
+                            reach: rule.right_reach(),
                             actions: rule.actions.clone(),
                         });
                     }
                 }
-                lookups[idx] = Some(ResolverLookup::Contextual(ids));
+                let mut glyphs: Vec<Gid> = Vec::with_capacity(groups.len());
+                let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(groups.len());
+                let mut flat: Vec<u32> = Vec::new();
+                for (g, rids) in groups {
+                    glyphs.push(g);
+                    let start = u32::try_from(flat.len())
+                        .map_err(|_| CompileError::CapExceeded("resolver index"))?;
+                    let len = u32::try_from(rids.len())
+                        .map_err(|_| CompileError::CapExceeded("resolver index"))?;
+                    ranges.push((start, len));
+                    flat.extend(rids);
+                }
+                lookup_index[idx] = Some(GlyphIndex {
+                    glyphs,
+                    ranges,
+                    flat,
+                    always,
+                });
+                lookups[idx] = Some(ResolverLookup::Contextual);
             }
             _ => {}
         }
     }
     fuel.spend(pattern_len as u64)?;
-    let matched_words = rules.len().div_ceil(64);
 
     let mut stage_list: Vec<u16> = stages.to_vec();
     stage_list.sort_unstable();
@@ -773,169 +866,66 @@ pub fn build_resolver(
     let mut plans: Vec<StagePlan> = Vec::with_capacity(stage_list.len());
     for &stage_lookup in &stage_list {
         let mut kind = StageKind::Single;
-        let mut input_preds: Vec<u16> = Vec::new();
-        let mut stage_rids: Vec<u32> = Vec::new();
+        let mut bitmap = vec![0u64; BITMAP_WORDS];
         match lookups.get(usize::from(stage_lookup)) {
-            Some(Some(ResolverLookup::Single(maps))) => {
-                let pair_count: usize = maps.iter().map(Vec::len).sum();
-                fuel.spend(pair_count as u64)?;
-                let mut pairs: Vec<(Gid, Gid)> = Vec::with_capacity(pair_count);
-                for sub in maps {
-                    for &(inp, _) in sub {
-                        pairs.push((inp, inp));
-                    }
+            Some(Some(ResolverLookup::Single(pairs))) => {
+                fuel.spend(pairs.len() as u64)?;
+                for &(inp, _) in pairs {
+                    bitmap_set_range(&mut bitmap, inp, inp, true);
                 }
-                let cov = Coverage::from_ranges(pairs);
-                input_preds.push(pred_id(&Pred::Cov(cov), &mut preds)?);
             }
             Some(Some(ResolverLookup::Reverse(tables))) => {
                 kind = StageKind::Reverse;
                 let range_count: usize = tables.iter().map(|t| t.input_coverage.ranges.len()).sum();
                 fuel.spend(range_count as u64)?;
-                let mut pairs: Vec<(Gid, Gid)> = Vec::with_capacity(range_count);
                 for table in tables {
                     for &(s, e) in &table.input_coverage.ranges {
-                        pairs.push((s, e));
+                        bitmap_set_range(&mut bitmap, s, e, true);
                     }
                 }
-                let cov = Coverage::from_ranges(pairs);
-                input_preds.push(pred_id(&Pred::Cov(cov), &mut preds)?);
             }
-            Some(Some(ResolverLookup::Contextual(own_rids))) => {
+            Some(Some(ResolverLookup::Contextual)) => {
                 kind = StageKind::Contextual;
-                for &rid in own_rids {
-                    if let Some(rule) = rules.get(rid as usize) {
-                        if !input_preds.contains(&rule.anchor_pid) {
-                            input_preds.push(rule.anchor_pid);
-                        }
-                    }
+                let Some(Some(index)) = lookup_index.get(usize::from(stage_lookup)) else {
+                    plans.push(StagePlan {
+                        lookup: stage_lookup,
+                        kind,
+                        bitmap,
+                        has_candidates: false,
+                    });
+                    continue;
+                };
+                fuel.spend((index.glyphs.len() + index.always.len()) as u64)?;
+                for &g in &index.glyphs {
+                    bitmap_set_range(&mut bitmap, g, g, true);
                 }
-                // Include nested contextual record targets so their rules
-                // are harvested against this stage's `prev` buffer.
-                let mut visited: BTreeSet<u16> = BTreeSet::new();
-                let mut stack: Vec<u16> = vec![stage_lookup];
-                while let Some(li) = stack.pop() {
-                    fuel.spend(1)?;
-                    if !visited.insert(li) {
-                        continue;
-                    }
-                    if let Some(Some(ResolverLookup::Contextual(rids))) =
-                        lookups.get(usize::from(li))
-                    {
-                        for &rid in rids {
-                            fuel.spend(1)?;
-                            stage_rids.push(rid);
-                            if let Some(rule) = rules.get(rid as usize) {
-                                for a in &rule.actions {
-                                    fuel.spend(1)?;
-                                    if matches!(
-                                        lookups.get(usize::from(a.lookup)),
-                                        Some(Some(ResolverLookup::Contextual(_)))
-                                    ) {
-                                        stack.push(a.lookup);
-                                    }
-                                }
-                            }
+                for &rid in &index.always {
+                    if let Some(rule) = rules.get(rid as usize) {
+                        if let Some(pred) = preds.get(usize::from(rule.anchor_pid)) {
+                            bitmap_set_pred(&mut bitmap, pred, &program.class_defs);
                         }
                     }
                 }
             }
             _ => {}
         }
-        let mut ac_edges: Vec<Vec<(u16, u16)>> = vec![Vec::new()];
-        let mut ac_term: Vec<Vec<u32>> = vec![Vec::new()];
-        for &rid in &stage_rids {
-            let ridus = rid as usize;
-            let Some(rule) = rules.get(ridus) else {
-                continue;
-            };
-            let right_len = right_patterns.get(ridus).map_or(0, Vec::len);
-            fuel.spend(1u64 + right_len as u64)?;
-            let mut node = 0u16;
-            node = ac_insert(node, rule.anchor_pid, &mut ac_edges, &mut ac_term)?;
-            if let Some(right) = right_patterns.get(ridus) {
-                for &pid in right {
-                    node = ac_insert(node, pid, &mut ac_edges, &mut ac_term)?;
-                }
-            }
-            if let Some(terms) = ac_term.get_mut(usize::from(node)) {
-                terms.push(rid);
-            }
-        }
+        let has_candidates = bitmap.iter().any(|&w| w != 0);
         plans.push(StagePlan {
             lookup: stage_lookup,
             kind,
-            input_preds,
-            ac_edges,
-            ac_term,
+            bitmap,
+            has_candidates,
         });
-    }
-
-    // Backtrack AC trie over effective-stream patterns (stream order).
-    let mut bt_edges: Vec<BTreeMap<u16, usize>> = vec![BTreeMap::new()];
-    let mut bt_term: Vec<Vec<u32>> = vec![Vec::new()];
-    for (rid, pat) in bt_patterns.iter().enumerate() {
-        if pat.is_empty() {
-            continue;
-        }
-        let mut node = 0usize;
-        for &pid in pat {
-            let next = match bt_edges[node].get(&pid) {
-                Some(&n) => n,
-                None => {
-                    bt_edges.push(BTreeMap::new());
-                    bt_term.push(Vec::new());
-                    let n = bt_edges.len() - 1;
-                    bt_edges[node].insert(pid, n);
-                    n
-                }
-            };
-            node = next;
-        }
-        bt_term[node].push(rid as u32);
-    }
-    let n_nodes = bt_edges.len();
-    let mut bt_fail = vec![0usize; n_nodes];
-    {
-        let mut queue: Vec<usize> = Vec::new();
-        let root_children: Vec<usize> = bt_edges[0].values().copied().collect();
-        for ch in root_children {
-            bt_fail[ch] = 0;
-            queue.push(ch);
-        }
-        let mut head = 0;
-        while head < queue.len() {
-            let u = queue[head];
-            head += 1;
-            let children: Vec<(u16, usize)> = bt_edges[u].iter().map(|(&p, &c)| (p, c)).collect();
-            for (pid, child) in children {
-                let mut f = bt_fail[u];
-                let target = loop {
-                    if let Some(&g) = bt_edges[f].get(&pid) {
-                        break g;
-                    }
-                    if f == 0 {
-                        break 0;
-                    }
-                    f = bt_fail[f];
-                };
-                bt_fail[child] = target;
-                queue.push(child);
-            }
-        }
     }
 
     Ok(RowResolver {
         stages: stage_list,
         plans,
         lookups,
+        lookup_index,
         rules,
         class_defs: program.class_defs.clone(),
         preds,
-        bt_edges,
-        bt_fail,
-        bt_term,
-        matched_words,
         max_seq,
         logged_exhaustion: AtomicBool::new(false),
     })

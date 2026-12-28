@@ -481,6 +481,31 @@ Still open:
   ---->.
 - crossfont's current GlyphKey / Rasterize shape (Phase 2).
 
+
+## EDIT — 2026-12-28: pivot to a hybrid / partial machine
+
+What we learned (measured, not assumed):
+1. A single flat machine for the whole font does not work on complex fonts.
+   Fira Code / JetBrains Mono / Cascadia Code exceed the state budget. Raising
+   the cap only makes it slower and hungrier — it still fails.
+2. The two-pass resolver is correct on every corpus font (differential-verified)
+   but is ~15,000–27,000 ns/cell. HarfBuzz is ~100–300 ns/cell.
+3. HarfBuzz with a cached plan is fast enough for a terminal. The original
+   premise "shaping is too expensive" was wrong.
+4. The flat machine, where it does compile (Iosevka, Monaspace), is ~3 ns/cell.
+
+New direction:
+- Do NOT compile the whole font into one table (state explosion).
+- Compile only the COMMON patterns into a small fast table — like a chess
+  endgame tablebase. Route rare / context-heavy rules to the resolver fallback.
+- Goal: correct on every corpus font, and fast enough that shaping is not the
+  terminal bottleneck.
+- Measure honestly against HarfBuzz. Report real ns/cell and miss-rate. Do not
+  claim a win unless output matches HarfBuzz exactly.
+
+Superseded: any goal requiring one full-font Mealy table under 4096 states for
+Fira / JetBrains / Cascadia. That goal is unreachable as specified.
+
 ================================================================================
 END OF ENDGOAL.TXT
 ================================================================================
