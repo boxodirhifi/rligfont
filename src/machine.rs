@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Runtime Mealy table + `step()`.
 //!
+//! EXPERIMENTAL: machines built by `compile` are not certified
+//! end-to-end equivalents of the resolver (see the
+//! `flat_machine_equivalence_gate` test for characterized
+//! divergences). The resolver in `crate::resolver` is authoritative.
+//!
 //! Zero allocation, no font types, no `read-fonts` dependency: this module
 //! is independently fuzzable (SR-3). `step` is a single bounds-checked
 //! table index — O(1) worst case, no hashing, no memoization.

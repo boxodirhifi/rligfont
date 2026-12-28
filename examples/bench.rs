@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use harfrust::{Buffer, Direction, Feature, Script, ShapeOptions, ShapePlan, ShaperFont};
 use read_fonts::types::Tag;
 use read_fonts::{FontRef, TableProvider};
-use rligfont::{ResolverScratch, compile_font};
+use rligfont::{CompileOptions, ResolverScratch, compile_font, compile_font_with_options};
 
 const ROWS: usize = 50;
 const COLS: usize = 200;
@@ -262,6 +262,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!();
 
     let mut results: Vec<BenchRow> = Vec::new();
+    let mut machine_results: Vec<(String, String, f64, f64)> = Vec::new();
     let mut found_fonts = 0usize;
     for name in font_names {
         let Some(path) = roots
@@ -310,6 +311,26 @@ fn run() -> Result<(), Box<dyn Error>> {
             &features,
         );
         let mut hbuffer = Buffer::new();
+        // Flat machine (opt-in, experimental): compiled separately and
+        // reported separately from the resolver; never mixed into the
+        // resolver timing above.
+        let machine_model = compile_font_with_options(
+            &bytes,
+            CompileOptions {
+                build_flat_table: true,
+                ..Default::default()
+            },
+        )?;
+        let machine = machine_model.machine.as_ref();
+        let machine_delay = machine_model.stats.right_radius;
+        if let Some(m) = machine {
+            println!(
+                "machine {name}: states={} symbols={} table_bytes={}",
+                m.n_states(),
+                m.n_classes(),
+                m.table_bytes()
+            );
+        }
 
         for workload in &workloads {
             let row_gids: Vec<Vec<u16>> = workload
@@ -402,6 +423,35 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let (harf_med_ms, harf_p99_ms, harf_ns_per_cell) = summarize(harf_times);
 
+            if let Some(m) = machine {
+                let run_machine = |m: &rligfont::Machine| {
+                    for row in &row_gids {
+                        let mut state = m.initial_state();
+                        for &g in row {
+                            let (o, ns) = m.step(state, m.class_of(g));
+                            black_box(o);
+                            state = ns;
+                        }
+                        for _ in 0..machine_delay {
+                            let (o, ns) = m.step(state, m.pad_class());
+                            black_box(o);
+                            state = ns;
+                        }
+                    }
+                };
+                for _ in 0..WARMUP_FRAMES {
+                    run_machine(m);
+                }
+                let mut mtimed = Vec::with_capacity(ITERATIONS);
+                for _ in 0..ITERATIONS {
+                    let start = Instant::now();
+                    run_machine(m);
+                    mtimed.push(start.elapsed());
+                }
+                let (m_med_ms, _m_p99_ms, m_ns) = summarize(mtimed);
+                machine_results.push((name.to_string(), workload.name.to_string(), m_med_ms, m_ns));
+            }
+
             results.push(BenchRow {
                 font: name.to_string(),
                 workload: workload.name,
@@ -458,6 +508,21 @@ fn run() -> Result<(), Box<dyn Error>> {
             "{:<34} {:>9} {:>12.4} {:>12.4} {:>10.2} {:>18.2}",
             r.font, r.workload, r.harf_med_ms, r.harf_p99_ms, r.harf_ns_per_cell, r.ratio
         );
+    }
+    println!();
+    println!("== Flat machine (opt-in, experimental/uncertified; separate from resolver) ==");
+    println!(
+        "{:<34} {:>9} {:>12} {:>12} {:>10} {:>8}",
+        "font", "load", "med ms/frm", "ns/cell", "states", "symbols"
+    );
+    for (font, load, med_ms, ns_cell) in &machine_results {
+        println!(
+            "{:<34} {:>9} {:>12.4} {:>12.2} {:>10} {:>8}",
+            font, load, med_ms, ns_cell, "-", "-"
+        );
+    }
+    if machine_results.is_empty() {
+        println!("(no flat machine built for any corpus font under the state cap)");
     }
     println!();
     println!(

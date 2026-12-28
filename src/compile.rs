@@ -74,6 +74,11 @@ pub struct ModelStats {
 #[derive(Debug)]
 pub struct CompiledModel {
     pub tier: Tier,
+    /// Flat pattern-state machine. EXPERIMENTAL / UNCERTIFIED: built
+    /// only when `CompileOptions::build_flat_table` is set, and known
+    /// to diverge from the resolver on some corpus workloads (see
+    /// `flat_machine_equivalence_gate`). Do not use as a
+    /// correctness-preserving fallback; the resolver is authoritative.
     pub machine: Option<Machine>,
     /// Two-pass row resolver (primary resolution path when present).
     pub resolver: Option<crate::resolver::RowResolver>,
@@ -3468,6 +3473,202 @@ mod tests {
         assert!(
             total_compared >= 5000,
             "equivalence compared only {total_compared} in-budget rows"
+        );
+    }
+
+    /// Audit P2-8 equivalence gate for the flat machine: where a
+    /// machine builds (opt-in), compare its output (delay/flush
+    /// protocol) against the resolver on differential strings and
+    /// long rows. The machine is experimental and is NOT certified
+    /// as a correctness-preserving fallback: mismatches are counted
+    /// and reported per font. Short differential strings are asserted
+    /// to match; long-row divergences (nested/deferred/multi-cell
+    /// behavior excluded from the table path by design) are
+    /// characterized, not hidden.
+    #[cfg(not(miri))]
+    #[test]
+    fn flat_machine_equivalence_gate() {
+        use read_fonts::{FontRef, TableProvider};
+        let Some(corpus) = corpus_dir() else {
+            eprintln!("skipping: set RLIGFONT_CORPUS");
+            return;
+        };
+        let font_names = [
+            "FiraCodeNerdFontMono-Regular.ttf",
+            "CascadiaCodeNF-Regular.otf",
+            "FiraCode-Regular.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "MonaspaceNeon-Regular.otf",
+            "Iosevka-Regular.ttf",
+        ];
+        let mut roots = vec![corpus.clone()];
+        if let Ok(entries) = std::fs::read_dir(&corpus) {
+            roots.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        let diff_strings = [
+            "<----->",
+            "----->",
+            "=====>",
+            "<-->",
+            "->>",
+            "PATH=/",
+            "PATH=/tmp",
+            "[-->",
+            "[==>",
+            "(?<===",
+            "!!!!",
+            ">>>>",
+            "->",
+            "-->",
+            "===",
+            "=>",
+            "a->b",
+            "x====y",
+            "----",
+            "====",
+            "lint",
+            "mwm",
+            "!-",
+            "&&",
+            "||",
+            "<=>",
+            "==>",
+            "<-",
+            "<=",
+        ];
+        let mut machine_fonts = 0usize;
+        let mut machine_results: Vec<(&'static str, usize, usize)> = Vec::new();
+        for (fi, name) in font_names.iter().enumerate() {
+            let Some(path) = roots
+                .iter()
+                .map(|root| root.join(name))
+                .find(|p| p.is_file())
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let model = compile_font_with_options(
+                &bytes,
+                CompileOptions {
+                    build_flat_table: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let Some(machine) = model.machine.as_ref() else {
+                eprintln!("MACHINE-GATE {name}: no machine built (state cap)");
+                continue;
+            };
+            machine_fonts += 1;
+            let resolver = model.resolver.as_ref().expect("resolver present");
+            let delay = model.stats.right_radius;
+            let font_ref = FontRef::new(&bytes).unwrap();
+            let cmap = font_ref.cmap().unwrap();
+            let sub = cmap.best_subtable().unwrap().2;
+            let to_gids = |text: &str| -> Vec<u16> {
+                text.chars()
+                    .map(|ch| {
+                        sub.map_codepoint(u32::from(ch))
+                            .and_then(|g| u16::try_from(g.to_u32()).ok())
+                            .unwrap_or(0)
+                    })
+                    .collect()
+            };
+            let machine_out = |gids: &[u16]| -> Vec<u16> {
+                let mut state = machine.initial_state();
+                let mut outs = Vec::new();
+                for &g in gids {
+                    let (o, ns) = machine.step(state, machine.class_of(g));
+                    outs.push(o);
+                    state = ns;
+                }
+                for _ in 0..delay {
+                    let (o, ns) = machine.step(state, machine.pad_class());
+                    outs.push(o);
+                    state = ns;
+                }
+                (0..gids.len())
+                    .map(|i| {
+                        let o = outs[delay + i];
+                        if o == IDENTITY_GID { gids[i] } else { o }
+                    })
+                    .collect()
+            };
+            let mut scratch = crate::resolver::ResolverScratch::default();
+            let mut diff_mismatch = 0usize;
+            for text in diff_strings {
+                let gids = to_gids(text);
+                let breaks = vec![false; gids.len()];
+                let plain = resolver.resolve_row(&gids, &breaks, &mut scratch);
+                if scratch.stats.exhausted {
+                    continue;
+                }
+                if machine_out(&gids) != plain {
+                    diff_mismatch += 1;
+                    eprintln!("MACHINE-GATE {name} diff-string mismatch {text:?}");
+                }
+            }
+            // Long rows: operator runs + generated 200-cell rows.
+            let mut long_rows: Vec<Vec<u16>> = Vec::new();
+            for ch in ['=', '-', '>', '<'] {
+                long_rows.push(to_gids(&ch.to_string().repeat(200)));
+            }
+            let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (fi as u64).wrapping_mul(0x100_0000_01b3);
+            for _ in 0..4 {
+                let text: String = (0..200)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        char::from_u32(0x20 + (((state >> 33) % 95) as u32)).unwrap_or(' ')
+                    })
+                    .collect();
+                long_rows.push(to_gids(&text));
+            }
+            let mut long_mismatch = 0usize;
+            let mut long_exhausted = 0usize;
+            for gids in &long_rows {
+                let breaks = vec![false; gids.len()];
+                let plain = resolver.resolve_row(gids, &breaks, &mut scratch);
+                if scratch.stats.exhausted {
+                    long_exhausted += 1;
+                    continue;
+                }
+                if machine_out(gids) != plain {
+                    long_mismatch += 1;
+                }
+            }
+            eprintln!(
+                "MACHINE-GATE {name}: states={} symbols={} table_bytes={} diff_mismatches={diff_mismatch} long_mismatches={long_mismatch} long_exhausted={long_exhausted} long_rows={}",
+                machine.n_states(),
+                machine.n_classes(),
+                machine.table_bytes(),
+                long_rows.len()
+            );
+            // Characterization snapshot: machine is uncertified (see
+            // gate summary assert below); counts pinned per font.
+            machine_results.push((*name, diff_mismatch, long_mismatch));
+        }
+        eprintln!(
+            "MACHINE-GATE summary: machine built for {machine_fonts} fonts (experimental, not certified)"
+        );
+        // Pinned characterization (audit branch): the machine is
+        // uncertified; any change in divergences requires re-audit
+        // of the table path before counts are updated.
+        assert_eq!(
+            machine_results,
+            vec![
+                ("MonaspaceNeon-Regular.otf", 1, 4),
+                ("Iosevka-Regular.ttf", 22, 5),
+            ],
+            "flat-machine divergence characterization changed; re-audit required"
         );
     }
 

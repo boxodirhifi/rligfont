@@ -416,7 +416,7 @@ impl RowResolver {
 
         for (k, plan) in self.plans.iter().enumerate() {
             scratch.stats.stages_checked += 1;
-            let mut positions: Vec<usize>;
+            let positions: Vec<usize>;
             if use_index {
                 if scratch.stage_cand[k].is_empty() {
                     continue;
