@@ -64,6 +64,20 @@ pub struct ResolveStats {
     pub stages_engaged: usize,
     pub max_candidates: usize,
     pub exhausted: bool,
+    /// Non-empty rows resolved via the sparse glyph-stage index path.
+    pub rows_indexed: usize,
+    /// Non-empty rows that used bitmap scans because the glyph-stage
+    /// index (`glyph_stages`) was unavailable.
+    pub rows_fallback_no_index: usize,
+    /// Non-empty rows that used bitmap scans because initial
+    /// candidate density exceeded `MAX_INDEX_PUSHES_PER_CELL`.
+    pub rows_fallback_density: usize,
+    /// Engaged stages on the index path where `scratch.changed` was
+    /// empty after the stage completed.
+    pub stages_engaged_zero_changed_index: usize,
+    /// Rule tests contributed by always-check rules (subset of
+    /// `rule_tests`).
+    pub rule_tests_always: usize,
 }
 
 impl ResolveStats {
@@ -408,10 +422,17 @@ impl RowResolver {
         let mut use_index = false;
         if self.glyph_stages.is_some() {
             match self.build_initial_candidates(scratch, n) {
-                Ok(true) => use_index = true,
-                Ok(false) => {}
+                Ok(true) => {
+                    use_index = true;
+                    scratch.stats.rows_indexed += 1;
+                }
+                Ok(false) => {
+                    scratch.stats.rows_fallback_density += 1;
+                }
                 Err(()) => return self.plain(glyphs, scratch),
             }
+        } else {
+            scratch.stats.rows_fallback_no_index += 1;
         }
 
         for (k, plan) in self.plans.iter().enumerate() {
@@ -532,6 +553,9 @@ impl RowResolver {
                 }
             }
 
+            if use_index && scratch.changed.is_empty() {
+                scratch.stats.stages_engaged_zero_changed_index += 1;
+            }
             if use_index {
                 scratch.stage_cand[k] = positions;
                 if !self.update_future_candidates(scratch, k) {
@@ -801,6 +825,9 @@ impl RowResolver {
                             (r, true)
                         };
                     stats.rule_tests += 1;
+                    if from_always {
+                        stats.rule_tests_always += 1;
+                    }
                     if stats.rule_tests > MAX_ROW_WORK {
                         return ApplyOutcome::BudgetOut;
                     }
@@ -1207,4 +1234,123 @@ pub fn build_resolver(
         max_seq,
         logged_exhaustion: AtomicBool::new(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Action, Coverage, Lookup, Rule};
+
+    fn single_lookup(index: u16, pairs: Vec<(u16, u16)>) -> Lookup {
+        Lookup {
+            index,
+            raw_type: 1,
+            flags: 0,
+            body: LookupBody::Single(vec![pairs]),
+        }
+    }
+
+    fn program(lookups: Vec<Lookup>, stages: Vec<u16>) -> Program {
+        let mut p = Program {
+            num_glyphs: 6000,
+            raw_glyphs: vec![10, 11, 20],
+            ..Default::default()
+        };
+        p.lookups = lookups.into_iter().map(Some).collect();
+        p.feature_lookups = stages;
+        p
+    }
+
+    fn build(p: &Program) -> RowResolver {
+        let compiled = vec![true; p.lookups.len()];
+        let mut fuel = Fuel::new(crate::COMPILE_FUEL);
+        build_resolver(p, &compiled, &p.feature_lookups, &mut fuel).unwrap()
+    }
+
+    /// Step-0 instrumentation: exactly one row-path counter per
+    /// non-empty row, zero-changed and always-rule counters, and no
+    /// counting for empty rows.
+    #[test]
+    fn step0_counters() {
+        // Three single stages keyed on glyph 10: stages_for(10) has 3
+        // entries, so a row of 10s exceeds the density threshold
+        // (2 pushes/cell) and falls back to scans.
+        let p = program(
+            vec![
+                single_lookup(0, vec![(10, 20)]),
+                single_lookup(1, vec![(10, 21)]),
+                single_lookup(2, vec![(10, 22)]),
+            ],
+            vec![0, 1, 2],
+        );
+        let res = build(&p);
+        let mut scratch = ResolverScratch::default();
+
+        let out = res.resolve_row(&[10u16; 65], &[], &mut scratch);
+        assert_eq!(out, vec![20u16; 65]);
+        assert_eq!(scratch.stats.rows_fallback_density, 1);
+        assert_eq!(scratch.stats.rows_indexed, 0);
+        assert_eq!(scratch.stats.rows_fallback_no_index, 0);
+
+        // Glyph 11 is in no stage bitmap: sparse index path, no stage
+        // engages, so no zero-changed count either.
+        let out = res.resolve_row(&[11, 11], &[], &mut scratch);
+        assert_eq!(out, vec![11, 11]);
+        assert_eq!(scratch.stats.rows_indexed, 1);
+        assert_eq!(scratch.stats.stages_engaged_zero_changed_index, 0);
+
+        // Empty rows return before path selection: nothing counted.
+        let out = res.resolve_row(&[], &[], &mut scratch);
+        assert!(out.is_empty());
+        assert_eq!(scratch.stats.rows_indexed, 0);
+        assert_eq!(scratch.stats.rows_fallback_density, 0);
+        assert_eq!(scratch.stats.rows_fallback_no_index, 0);
+
+        // No glyph-stage index -> scan fallback counter.
+        let mut res_no_index = build(&p);
+        res_no_index.glyph_stages = None;
+        let out = res_no_index.resolve_row(&[10], &[], &mut scratch);
+        assert_eq!(out, vec![20]);
+        assert_eq!(scratch.stats.rows_fallback_no_index, 1);
+        assert_eq!(scratch.stats.rows_indexed, 0);
+
+        // Engaged stage with zero changed positions: identity single
+        // mapping 10->10 engages (candidate present) but writes nothing.
+        let p = program(vec![single_lookup(0, vec![(10, 10)])], vec![0]);
+        let res = build(&p);
+        let out = res.resolve_row(&[10, 11], &[], &mut scratch);
+        assert_eq!(out, vec![10, 11]);
+        assert_eq!(scratch.stats.rows_indexed, 1);
+        assert_eq!(scratch.stats.stages_engaged, 1);
+        assert_eq!(scratch.stats.stages_engaged_zero_changed_index, 1);
+
+        // Always-check rule: anchor coverage wider than the indexed
+        // population cap goes on the always list and is counted.
+        let wide = Coverage::from_ranges(vec![(0, 5000)]);
+        let p = program(
+            vec![
+                single_lookup(0, vec![(10, 100)]),
+                Lookup {
+                    index: 1,
+                    raw_type: 6,
+                    flags: 0,
+                    body: LookupBody::Contextual(vec![vec![Rule {
+                        anchor: Pred::Cov(wide),
+                        input_extra: vec![Pred::Cov(Coverage::singleton(11))],
+                        backtrack: vec![],
+                        lookahead: vec![],
+                        actions: vec![Action {
+                            sequence_index: 0,
+                            lookup: 0,
+                        }],
+                    }]]),
+                },
+            ],
+            vec![1],
+        );
+        let res = build(&p);
+        let out = res.resolve_row(&[10, 11], &[], &mut scratch);
+        assert_eq!(out, vec![100, 11]);
+        assert_eq!(scratch.stats.rule_tests_always, 1);
+    }
 }
