@@ -97,6 +97,50 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
                     r.rule_count(),
                     r.max_seq()
                 );
+                // Step-0 instrumentation (untimed diagnostic): resolve a
+                // few sample rows and aggregate the per-row counters.
+                if let Ok(font) = FontRef::new(bytes) {
+                    if let Ok(cmap) = font.cmap() {
+                        if let Some((_, _, sub)) = cmap.best_subtable() {
+                            let mut scratch = rligfont::ResolverScratch::default();
+                            let (
+                                mut indexed,
+                                mut dense,
+                                mut fb_no,
+                                mut fb_den,
+                                mut zero_ch,
+                                mut always,
+                                mut rt,
+                                mut pt,
+                            ) = (
+                                0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+                            );
+                            for text in ["----->", "=====>", "a->b == c", "aaaaaaaaaaaaaaaaaaaa"] {
+                                let gids: Vec<u16> = text
+                                    .chars()
+                                    .map(|ch| {
+                                        sub.map_codepoint(u32::from(ch))
+                                            .and_then(|g| u16::try_from(g.to_u32()).ok())
+                                            .unwrap_or(0)
+                                    })
+                                    .collect();
+                                let breaks = vec![false; gids.len()];
+                                let _ = r.resolve_row(&gids, &breaks, &mut scratch);
+                                indexed += scratch.stats.rows_indexed;
+                                dense += scratch.stats.rows_dense_bitset;
+                                fb_no += scratch.stats.rows_fallback_no_index;
+                                fb_den += scratch.stats.rows_fallback_density;
+                                zero_ch += scratch.stats.stages_engaged_zero_changed_index;
+                                always += scratch.stats.rule_tests_always;
+                                rt += scratch.stats.rule_tests;
+                                pt += scratch.stats.prefilter_tests;
+                            }
+                            println!(
+                                "resolver stats (sample rows): indexed={indexed} dense_bitset={dense} fallback_no_index={fb_no} fallback_density={fb_den} engaged_zero_changed_index={zero_ch} rule_tests_always={always} rule_tests={rt} prefilter_tests={pt}"
+                            );
+                        }
+                    }
+                }
             }
             if let Some(m) = &model.machine {
                 println!(
