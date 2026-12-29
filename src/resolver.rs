@@ -69,11 +69,14 @@ pub struct ResolveStats {
     /// Non-empty rows that used bitmap scans because the glyph-stage
     /// index (`glyph_stages`) was unavailable.
     pub rows_fallback_no_index: usize,
-    /// Non-empty rows that used bitmap scans because initial
-    /// candidate density exceeded `MAX_INDEX_PUSHES_PER_CELL`.
+    /// Non-empty rows resolved via the dense candidate-bitset carrier.
+    pub rows_dense_bitset: usize,
+    /// Non-empty rows that used bitmap scans because the sparse index
+    /// was too dense and the dense bitset carrier was below its minimum
+    /// useful size or above its fixed cap.
     pub rows_fallback_density: usize,
-    /// Engaged stages on the index path where `scratch.changed` was
-    /// empty after the stage completed.
+    /// Engaged stages on the sparse-index or dense-bitset path where
+    /// `scratch.changed` was empty after the stage completed.
     pub stages_engaged_zero_changed_index: usize,
     /// Rule tests contributed by always-check rules (subset of
     /// `rule_tests`).
@@ -98,8 +101,13 @@ pub struct ResolverScratch {
     /// Candidate anchor positions for the current stage (scan path).
     cand_positions: Vec<usize>,
     /// Per-stage candidate positions maintained by the glyph index
-    /// (index path), sized to the plan count on first use.
+    /// (sparse index path), sized to the plan count on first use.
     stage_cand: Vec<Vec<usize>>,
+    /// Flat dense candidate arena: stage `s` owns
+    /// `[s * dense_stride .. (s + 1) * dense_stride]`.
+    stage_pos_bits: Vec<u64>,
+    /// Number of u64 words per stage in `stage_pos_bits`.
+    dense_stride: usize,
     /// Positions written by the current stage (deduped via marks).
     changed: Vec<usize>,
     changed_marks: Vec<u32>,
@@ -212,9 +220,15 @@ impl GlyphStages {
 /// fallback is used instead of building the index.
 const MAX_GLYPH_STAGE_ENTRIES: u64 = 2_000_000;
 /// Adaptive fallback: if building initial candidate lists would push
-/// more than this many (cell, stage) pairs per cell on average, use
-/// full bitmap scans for the row instead.
+/// more than this many (cell, stage) pairs per cell on average, use the
+/// dense bitset carrier when it fits, otherwise full bitmap scans.
 const MAX_INDEX_PUSHES_PER_CELL: usize = 2;
+/// Maximum number of u64 words in the reusable dense candidate arena.
+/// 1,048,576 words = 8 MiB. Larger rows/stage sets use scan fallback.
+const MAX_DENSE_BITSET_WORDS: usize = 1_048_576;
+/// Below this many stage-words, bitset bookkeeping costs more than the
+/// bitmap scans it replaces (measured on Monaspace texture rows).
+const MIN_DENSE_BITSET_WORDS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StageKind {
@@ -420,20 +434,29 @@ impl RowResolver {
         }
 
         let mut use_index = false;
+        let mut use_bits = false;
         if self.glyph_stages.is_some() {
             match self.build_initial_candidates(scratch, n) {
                 Ok(true) => {
                     use_index = true;
                     scratch.stats.rows_indexed += 1;
                 }
-                Ok(false) => {
-                    scratch.stats.rows_fallback_density += 1;
-                }
+                Ok(false) => match self.build_dense_bitsets(scratch, n) {
+                    Ok(true) => {
+                        use_bits = true;
+                        scratch.stats.rows_dense_bitset += 1;
+                    }
+                    Ok(false) => {
+                        scratch.stats.rows_fallback_density += 1;
+                    }
+                    Err(()) => return self.plain(glyphs, scratch),
+                },
                 Err(()) => return self.plain(glyphs, scratch),
             }
         } else {
             scratch.stats.rows_fallback_no_index += 1;
         }
+        let track_changed = use_index || use_bits;
 
         for (k, plan) in self.plans.iter().enumerate() {
             scratch.stats.stages_checked += 1;
@@ -442,6 +465,34 @@ impl RowResolver {
                     continue;
                 }
                 std::mem::take(&mut scratch.stage_cand[k])
+            } else if use_bits {
+                let base = k.saturating_mul(scratch.dense_stride);
+                let end = base.saturating_add(scratch.dense_stride);
+                let Some(bits) = scratch.stage_pos_bits.get(base..end) else {
+                    return self.plain(glyphs, scratch);
+                };
+                if bits.iter().all(|&w| w == 0) {
+                    continue;
+                }
+                scratch.cand_positions.clear();
+                // All carriers store positions ascending. Reverse stages
+                // reverse this slice inside `apply_reverse_stage`, so their
+                // effective traversal remains right-to-left.
+                for (wi, &word0) in bits.iter().enumerate() {
+                    let mut word = word0;
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        let pos = wi * 64 + bit;
+                        if pos < n {
+                            scratch.cand_positions.push(pos);
+                        }
+                        word &= word - 1;
+                    }
+                }
+                for word in &mut scratch.stage_pos_bits[base..end] {
+                    *word = 0;
+                }
+                std::mem::take(&mut scratch.cand_positions)
             } else {
                 if !plan.has_candidates {
                     continue;
@@ -478,7 +529,7 @@ impl RowResolver {
                                 let nv = pairs[pos].1;
                                 if nv != g {
                                     scratch.cur[i] = nv;
-                                    if use_index {
+                                    if track_changed {
                                         record_changed(
                                             &mut scratch.changed,
                                             &mut scratch.changed_marks,
@@ -499,7 +550,7 @@ impl RowResolver {
                         breaks,
                         &mut scratch.stats,
                         &positions,
-                        use_index,
+                        track_changed,
                         &mut scratch.changed,
                         &mut scratch.changed_marks,
                         stamp,
@@ -535,7 +586,7 @@ impl RowResolver {
                             i,
                             0,
                             &mut skip_until,
-                            use_index,
+                            track_changed,
                             &mut scratch.changed,
                             &mut scratch.changed_marks,
                             stamp,
@@ -553,12 +604,17 @@ impl RowResolver {
                 }
             }
 
-            if use_index && scratch.changed.is_empty() {
+            if track_changed && scratch.changed.is_empty() {
                 scratch.stats.stages_engaged_zero_changed_index += 1;
             }
             if use_index {
                 scratch.stage_cand[k] = positions;
                 if !self.update_future_candidates(scratch, k) {
+                    return self.plain(glyphs, scratch);
+                }
+            } else if use_bits {
+                scratch.cand_positions = positions;
+                if !self.update_future_bitsets(scratch, k) {
                     return self.plain(glyphs, scratch);
                 }
             } else {
@@ -570,9 +626,9 @@ impl RowResolver {
     }
 
     /// Build per-stage candidate position lists for the raw row from
-    /// the glyph->stage index. Returns Ok(true) when the index path
-    /// is used, Ok(false) when the row is too dense for it (caller
-    /// falls back to bitmap scans), Err(()) on budget exhaustion.
+    /// the glyph->stage index. Returns Ok(true) when the sparse index
+    /// path is used, Ok(false) when the row is too dense for it (caller
+    /// tries the dense bitset carrier), Err(()) on budget exhaustion.
     fn build_initial_candidates(
         &self,
         scratch: &mut ResolverScratch,
@@ -600,6 +656,123 @@ impl RowResolver {
             }
         }
         Ok(true)
+    }
+
+    /// Build dense per-stage candidate bitsets from the raw row.
+    /// Returns Ok(false) when the reusable arena is below the measured
+    /// minimum useful size or above its fixed cap; the caller then uses
+    /// bitmap scans.
+    fn build_dense_bitsets(&self, scratch: &mut ResolverScratch, n: usize) -> Result<bool, ()> {
+        self.build_dense_bitsets_capped(scratch, n, MAX_DENSE_BITSET_WORDS)
+    }
+
+    fn build_dense_bitsets_capped(
+        &self,
+        scratch: &mut ResolverScratch,
+        n: usize,
+        max_words: usize,
+    ) -> Result<bool, ()> {
+        let Some(gs) = &self.glyph_stages else {
+            return Ok(false);
+        };
+        let words = n / 64 + usize::from(n % 64 != 0);
+        let Some(total) = self.plans.len().checked_mul(words) else {
+            return Ok(false);
+        };
+        if total < MIN_DENSE_BITSET_WORDS || total > max_words {
+            return Ok(false);
+        }
+        scratch.dense_stride = words;
+        if scratch.stage_pos_bits.len() < total {
+            scratch.stage_pos_bits.resize(total, 0);
+        } else {
+            scratch.stage_pos_bits[..total].fill(0);
+        }
+        for i in 0..n {
+            for &s in gs.stages_for(scratch.prev[i]) {
+                scratch.stats.prefilter_tests += 1;
+                if scratch.stats.over_budget() {
+                    return Err(());
+                }
+                let sidx = s as usize;
+                let Some(base) = sidx.checked_mul(words) else {
+                    return Ok(false);
+                };
+                let Some(idx) = base.checked_add(i / 64) else {
+                    return Ok(false);
+                };
+                if let Some(word) = scratch.stage_pos_bits.get_mut(idx) {
+                    *word |= 1u64 << (i % 64);
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Update future-stage candidate bitsets for positions whose glyph
+    /// changed. Returns false on budget exhaustion.
+    fn update_future_bitsets(&self, scratch: &mut ResolverScratch, done_stage: usize) -> bool {
+        let Some(gs) = &self.glyph_stages else {
+            return true;
+        };
+        if done_stage + 1 >= self.plans.len() || scratch.dense_stride == 0 {
+            return true;
+        }
+        let words = scratch.dense_stride;
+        for ci in 0..scratch.changed.len() {
+            let pos = scratch.changed[ci];
+            let old_g = scratch.prev[pos];
+            let new_g = scratch.cur[pos];
+            if old_g == new_g {
+                continue;
+            }
+            let old_stages = gs.stages_for(old_g);
+            let new_stages = gs.stages_for(new_g);
+            let (mut a, mut b) = (0usize, 0usize);
+            while a < old_stages.len() || b < new_stages.len() {
+                let s = if b >= new_stages.len()
+                    || (a < old_stages.len() && old_stages[a] <= new_stages[b])
+                {
+                    let v = old_stages[a];
+                    a += 1;
+                    v
+                } else {
+                    let v = new_stages[b];
+                    b += 1;
+                    v
+                };
+                let sidx = s as usize;
+                if sidx <= done_stage {
+                    continue;
+                }
+                scratch.stats.prefilter_tests += 1;
+                if scratch.stats.over_budget() {
+                    return false;
+                }
+                let Some(plan) = self.plans.get(sidx) else {
+                    continue;
+                };
+                let in_new = bitmap_test(&plan.bitmap, new_g);
+                let Some(base) = sidx.checked_mul(words) else {
+                    return false;
+                };
+                let Some(idx) = base.checked_add(pos / 64) else {
+                    return false;
+                };
+                let Some(word) = scratch.stage_pos_bits.get_mut(idx) else {
+                    return false;
+                };
+                let mask = 1u64 << (pos % 64);
+                if in_new {
+                    *word |= mask;
+                } else {
+                    *word &= !mask;
+                }
+            }
+        }
+        true
     }
 
     /// After stage `done`, update future stages' candidate lists for
@@ -1267,14 +1440,14 @@ mod tests {
         build_resolver(p, &compiled, &p.feature_lookups, &mut fuel).unwrap()
     }
 
-    /// Step-0 instrumentation: exactly one row-path counter per
+    /// Step-0/1 instrumentation: exactly one row-path counter per
     /// non-empty row, zero-changed and always-rule counters, and no
     /// counting for empty rows.
     #[test]
     fn step0_counters() {
         // Three single stages keyed on glyph 10: stages_for(10) has 3
         // entries, so a row of 10s exceeds the density threshold
-        // (2 pushes/cell) and falls back to scans.
+        // (2 pushes/cell). The tiny arena stays on bitmap scans.
         let p = program(
             vec![
                 single_lookup(0, vec![(10, 20)]),
@@ -1288,6 +1461,7 @@ mod tests {
 
         let out = res.resolve_row(&[10u16; 65], &[], &mut scratch);
         assert_eq!(out, vec![20u16; 65]);
+        assert_eq!(scratch.stats.rows_dense_bitset, 0);
         assert_eq!(scratch.stats.rows_fallback_density, 1);
         assert_eq!(scratch.stats.rows_indexed, 0);
         assert_eq!(scratch.stats.rows_fallback_no_index, 0);
@@ -1303,6 +1477,7 @@ mod tests {
         let out = res.resolve_row(&[], &[], &mut scratch);
         assert!(out.is_empty());
         assert_eq!(scratch.stats.rows_indexed, 0);
+        assert_eq!(scratch.stats.rows_dense_bitset, 0);
         assert_eq!(scratch.stats.rows_fallback_density, 0);
         assert_eq!(scratch.stats.rows_fallback_no_index, 0);
 
@@ -1313,6 +1488,7 @@ mod tests {
         assert_eq!(out, vec![20]);
         assert_eq!(scratch.stats.rows_fallback_no_index, 1);
         assert_eq!(scratch.stats.rows_indexed, 0);
+        assert_eq!(scratch.stats.rows_dense_bitset, 0);
 
         // Engaged stage with zero changed positions: identity single
         // mapping 10->10 engages (candidate present) but writes nothing.
@@ -1352,5 +1528,168 @@ mod tests {
         let out = res.resolve_row(&[10, 11], &[], &mut scratch);
         assert_eq!(out, vec![100, 11]);
         assert_eq!(scratch.stats.rule_tests_always, 1);
+    }
+
+    #[test]
+    fn dense_bitset_threshold_and_cap() {
+        // Exactly two pushes per cell stays on the sparse path.
+        let p = program(
+            vec![
+                single_lookup(0, vec![(10, 20)]),
+                single_lookup(1, vec![(10, 21)]),
+            ],
+            vec![0, 1],
+        );
+        let res = build(&p);
+        let mut scratch = ResolverScratch::default();
+        let out = res.resolve_row(&[10u16; 65], &[], &mut scratch);
+        assert_eq!(out, vec![20u16; 65]);
+        assert_eq!(scratch.stats.rows_indexed, 1);
+        assert_eq!(scratch.stats.rows_dense_bitset, 0);
+
+        // Three pushes per cell selects the dense carrier only when the
+        // stage-word arena is large enough to amortize bookkeeping.
+        let p = program(
+            vec![
+                single_lookup(0, vec![(10, 20)]),
+                single_lookup(1, vec![(10, 21)]),
+                single_lookup(2, vec![(10, 22)]),
+            ],
+            vec![0, 1, 2],
+        );
+        let res = build(&p);
+        let out = res.resolve_row(&[10u16; 65], &[], &mut scratch);
+        assert_eq!(out, vec![20u16; 65]);
+        assert_eq!(scratch.stats.rows_dense_bitset, 0);
+        assert_eq!(scratch.stats.rows_fallback_density, 1);
+
+        let out = res.resolve_row(&[10u16; 3000], &[], &mut scratch);
+        assert_eq!(out, vec![20u16; 3000]);
+        assert_eq!(scratch.stats.rows_dense_bitset, 1);
+        assert_eq!(scratch.stats.rows_fallback_density, 0);
+
+        // A zero-word cap rejects the dense carrier without touching it.
+        scratch.prev = vec![10u16; 3000];
+        assert!(
+            !res.build_dense_bitsets_capped(&mut scratch, 3000, 0)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn dense_bitset_updates_future_stages_and_reuses_arena() {
+        // Initial glyph 10 belongs to stages 0..=2, selecting bitsets.
+        // Stage 0 rewrites it to 20: stages 1/2 must lose the position and
+        // stage 3 must gain it.
+        let p = program(
+            vec![
+                single_lookup(0, vec![(10, 20)]),
+                single_lookup(1, vec![(10, 12)]),
+                single_lookup(2, vec![(10, 13)]),
+                single_lookup(3, vec![(20, 21)]),
+            ],
+            vec![0, 1, 2, 3],
+        );
+        let res = build(&p);
+        let mut scan = build(&p);
+        scan.glyph_stages = None;
+        let mut scratch = ResolverScratch::default();
+        let mut scan_scratch = ResolverScratch::default();
+
+        let out = res.resolve_row(&[10u16; 2049], &[], &mut scratch);
+        let expected = scan.resolve_row(&[10u16; 2049], &[], &mut scan_scratch);
+        assert_eq!(out, expected);
+        assert_eq!(out, vec![21u16; 2049]);
+        assert_eq!(scratch.stats.rows_dense_bitset, 1);
+        let cap = scratch.stage_pos_bits.capacity();
+        let out2 = res.resolve_row(&[10u16; 2049], &[], &mut scratch);
+        assert_eq!(out2, out);
+        assert_eq!(scratch.stage_pos_bits.capacity(), cap);
+    }
+
+    #[test]
+    fn dense_bitset_reverse_iteration_is_descending_across_words() {
+        let reverse = |index, out| Lookup {
+            index,
+            raw_type: 8,
+            flags: 0,
+            body: LookupBody::Reverse(vec![ReverseSubtable {
+                input_coverage: Coverage::singleton(10),
+                backtrack_coverages: vec![],
+                lookahead_coverages: vec![],
+                substitutes: vec![out],
+            }]),
+        };
+        let lookups = (0..128).map(|i| reverse(i, 20 + i)).collect();
+        let p = program(lookups, (0..128).collect());
+        let res = build(&p);
+        let mut scan = build(&p);
+        scan.glyph_stages = None;
+        let mut scratch = ResolverScratch::default();
+        let mut scan_scratch = ResolverScratch::default();
+        for n in [63usize, 64, 65, 128, 129] {
+            let row = vec![10u16; n];
+            let out = res.resolve_row(&row, &[], &mut scratch);
+            let expected = scan.resolve_row(&row, &[], &mut scan_scratch);
+            assert_eq!(out, expected, "n={n}");
+            assert_eq!(out, vec![20u16; n], "n={n}");
+            assert_eq!(scratch.stats.rows_dense_bitset, 1, "n={n}");
+        }
+    }
+
+    #[test]
+    fn dense_bitset_contextual_breaks_match_scan() {
+        let contextual = |index| Lookup {
+            index,
+            raw_type: 6,
+            flags: 0,
+            body: LookupBody::Contextual(vec![vec![Rule {
+                anchor: Pred::Cov(Coverage::singleton(10)),
+                input_extra: vec![Pred::Cov(Coverage::singleton(11))],
+                backtrack: vec![],
+                lookahead: vec![],
+                actions: vec![Action {
+                    sequence_index: 0,
+                    lookup: 4,
+                }],
+            }]]),
+        };
+        let p = program(
+            vec![
+                contextual(0),
+                single_lookup(1, vec![(10, 10)]),
+                single_lookup(2, vec![(10, 10)]),
+                single_lookup(3, vec![(10, 10)]),
+                single_lookup(4, vec![(10, 20)]),
+                single_lookup(5, vec![(10, 10)]),
+                single_lookup(6, vec![(10, 10)]),
+                single_lookup(7, vec![(10, 10)]),
+            ],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+        );
+        let res = build(&p);
+        let mut scan = build(&p);
+        scan.glyph_stages = None;
+        let mut row = [10u16, 11u16].repeat(544);
+        let mut breaks = vec![false; row.len()];
+        breaks[64] = true;
+        breaks[65] = true;
+        breaks[128] = true;
+        breaks[129] = true;
+        let mut scratch = ResolverScratch::default();
+        let mut scan_scratch = ResolverScratch::default();
+        let out = res.resolve_row(&row, &breaks, &mut scratch);
+        let expected = scan.resolve_row(&row, &breaks, &mut scan_scratch);
+        assert_eq!(out, expected);
+        assert_eq!(scratch.stats.rows_dense_bitset, 1);
+
+        // Same resolver/scratch with a different row length exercises arena
+        // resizing and tail-word clearing.
+        row.truncate(1024);
+        breaks.truncate(1024);
+        let out = res.resolve_row(&row, &breaks, &mut scratch);
+        let expected = scan.resolve_row(&row, &breaks, &mut scan_scratch);
+        assert_eq!(out, expected);
+        assert_eq!(scratch.stats.rows_dense_bitset, 1);
     }
 }

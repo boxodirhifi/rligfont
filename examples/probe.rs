@@ -105,13 +105,16 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
                             let mut scratch = rligfont::ResolverScratch::default();
                             let (
                                 mut indexed,
+                                mut dense,
                                 mut fb_no,
                                 mut fb_den,
                                 mut zero_ch,
                                 mut always,
                                 mut rt,
                                 mut pt,
-                            ) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                            ) = (
+                                0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+                            );
                             for text in ["----->", "=====>", "a->b == c", "aaaaaaaaaaaaaaaaaaaa"] {
                                 let gids: Vec<u16> = text
                                     .chars()
@@ -124,6 +127,7 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
                                 let breaks = vec![false; gids.len()];
                                 let _ = r.resolve_row(&gids, &breaks, &mut scratch);
                                 indexed += scratch.stats.rows_indexed;
+                                dense += scratch.stats.rows_dense_bitset;
                                 fb_no += scratch.stats.rows_fallback_no_index;
                                 fb_den += scratch.stats.rows_fallback_density;
                                 zero_ch += scratch.stats.stages_engaged_zero_changed_index;
@@ -132,7 +136,7 @@ fn probe_compiled(bytes: &[u8]) -> ProbeResult<()> {
                                 pt += scratch.stats.prefilter_tests;
                             }
                             println!(
-                                "resolver stats (sample rows): indexed={indexed} fallback_no_index={fb_no} fallback_density={fb_den} engaged_zero_changed_index={zero_ch} rule_tests_always={always} rule_tests={rt} prefilter_tests={pt}"
+                                "resolver stats (sample rows): indexed={indexed} dense_bitset={dense} fallback_no_index={fb_no} fallback_density={fb_den} engaged_zero_changed_index={zero_ch} rule_tests_always={always} rule_tests={rt} prefilter_tests={pt}"
                             );
                         }
                     }
